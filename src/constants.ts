@@ -34,7 +34,9 @@ export const API_ENDPOINTS = {
   USER_RESOURCE_SUMMARY: '/billing/meter/get-user-resource-summary',
   USER_RESOURCE: '/v2/billing/meter/get-user-resource',
   ENTERPRISE_USER_USAGE: '/v2/billing/meter/get-enterprise-user-usage',
-  USAGE_STATUS: '/v2/billing/meter/usage-status'
+  USAGE_STATUS: '/v2/billing/meter/usage-status',
+  // CodeBuddy 5.0.0 免费模型额度进度查询
+  CHAT_RATE_LIMIT_PROGRESS: '/v2/chat/rate-limit/progress'
 } as const;
 
 /**

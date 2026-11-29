@@ -7,6 +7,7 @@ import { isTodayCheckedIn } from './checkinService';
 import { showFailureWithActions } from './diagnostics';
 import { UsageTracker } from './usageTracker';
 import { loadCooldownEvents } from './cooldownLogWatcher';
+import { resolveAccountModelStatuses } from './modelQuotaService';
 import { acquireLock, getOtherLockedUids } from './accountLock';
 import { formatAccountLabel } from './importExportService';
 import { TokenLedger } from './tokenLedger';
@@ -142,24 +143,26 @@ export class StatusBarManager implements vscode.Disposable {
     let cooldownText = t('cooldown.normal');
     try {
       const cdFile = loadCooldownEvents();
-      const byModel = cdFile.byUid[active.uid];
-      if (byModel) {
-        const now = Date.now();
-        const activeCooldowns = Object.keys(byModel)
-          .map((m) => byModel[m])
-          .filter((ev) => ev && ev.resetAt > now)
-          .sort((a, b) => a.resetAt - b.resetAt);
-        if (activeCooldowns.length > 0) {
-          cooldownText = activeCooldowns
-            .map((ev) => {
-              const label = cdFile.modelNames[ev.modelId] || ev.modelId;
-              return t('status.tooltipModelCooldownItem', label, t('cooldown.until', fmtCooldownTime(ev.resetAt)));
-            })
-            .join('、');
-        }
+      const statuses = resolveAccountModelStatuses(cdFile, active.uid, Date.now(), active.enterpriseId);
+      if (statuses.length > 0) {
+        cooldownText = statuses
+          .map((item) => {
+            let stateText: string;
+            if (item.status === 'exhausted') {
+              stateText = item.resetAt > 0
+                ? t('cooldown.until', fmtCooldownTime(item.resetAt))
+                : t('cooldown.exhaustedNoTime');
+            } else {
+              stateText = item.resetAt > 0
+                ? t('cooldown.remainWithReset', item.remainPercent, fmtCooldownTime(item.resetAt))
+                : t('cooldown.remainOnly', item.remainPercent);
+            }
+            return t('status.tooltipModelCooldownItem', item.displayName, stateText);
+          })
+          .join('、');
       }
     } catch {
-      // 冷却记录读取失败不阻塞状态栏渲染
+      cooldownText = t('cooldown.readError');
     }
 
     md.appendMarkdown(t('status.tooltipHeader', isPrivacy ? t('status.privacyOn') : ''));

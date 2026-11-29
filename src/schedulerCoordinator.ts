@@ -5,6 +5,7 @@ import { CheckinService, todayCN } from './checkinService';
 import { AutoSwitcher, RotationEvent } from './autoSwitcher';
 import { CheckinScheduler } from './checkinScheduler';
 import { CooldownLogWatcher } from './cooldownLogWatcher';
+import { ModelQuotaService } from './modelQuotaService';
 import { UsageTracker } from './usageTracker';
 import { TokenLedger } from './tokenLedger';
 import { acquireLock, tryClaimSchedulerLeader, releaseSchedulerLeader } from './accountLock';
@@ -20,6 +21,7 @@ export interface SchedulerCoordinatorDeps {
   autoSwitcher: AutoSwitcher;
   checkinScheduler: CheckinScheduler;
   cooldownWatcher: CooldownLogWatcher;
+  modelQuotaService?: ModelQuotaService;
   usageTracker: UsageTracker;
   tokenLedger?: TokenLedger;
   onStateUpdated: () => void;
@@ -39,6 +41,8 @@ export class SchedulerCoordinator implements vscode.Disposable {
   private checkinTimer: NodeJS.Timeout | null = null;
   private quotaRefreshTimer: NodeJS.Timeout | null = null;
   private tokenRefreshTimer: NodeJS.Timeout | null = null;
+  private modelQuotaHintTimer: NodeJS.Timeout | null = null;
+  private lastModelQuotaHintSync = new Map<string, number>();
   private cleanups: Array<() => void> = [];
   private started = false;
   private disposed = false;
@@ -57,7 +61,7 @@ export class SchedulerCoordinator implements vscode.Disposable {
     if (this.started || this.disposed) return;
     this.started = true;
 
-    const { store, checkinService, autoSwitcher, checkinScheduler, cooldownWatcher, usageTracker, tokenLedger } = this.deps;
+    const { store, checkinService, autoSwitcher, checkinScheduler, cooldownWatcher, modelQuotaService, usageTracker, tokenLedger } = this.deps;
     const cfg = vscode.workspace.getConfiguration('buddyRelay');
 
     // 1. 绑定 Leader 检查到定点签到与 Token 全局刷新
@@ -100,6 +104,9 @@ export class SchedulerCoordinator implements vscode.Disposable {
 
     // 3. 绑定宿主日志 429 冷却监听并打通 autoSwitch.on429 被动切换
     this.bindEvent(cooldownWatcher, 'change', () => this.deps.onStateUpdated());
+    if (modelQuotaService) {
+      this.bindEvent(modelQuotaService, 'change', () => this.deps.onStateUpdated());
+    }
     this.bindEvent<{ uid: string; model: string; resetAt: number; hitAt: number }>(
       cooldownWatcher,
       'rateLimit',
@@ -115,6 +122,28 @@ export class SchedulerCoordinator implements vscode.Disposable {
           if (!this.disposed) this.deps.onStateUpdated();
         }).catch(() => {});
       }, 800);
+    });
+    this.bindEvent<{ uid?: string; reason?: string }>(cooldownWatcher, 'quotaHint', (ev) => {
+      if (!modelQuotaService || this.disposed) return;
+      const active = store.getActive();
+      if (!active || active.status === 'disabled') return;
+      if (ev?.uid && ev.uid !== active.uid) return;
+      const isUrgent = ev?.reason === 'execute_error';
+      const now = Date.now();
+      const lastAt = this.lastModelQuotaHintSync.get(active.id) || 0;
+      if (!isUrgent && now - lastAt < 30_000) return;
+
+      if (this.modelQuotaHintTimer) clearTimeout(this.modelQuotaHintTimer);
+      this.modelQuotaHintTimer = setTimeout(() => {
+        this.modelQuotaHintTimer = null;
+        if (this.disposed) return;
+        const target = store.getActive();
+        if (!target || target.status === 'disabled') return;
+        this.lastModelQuotaHintSync.set(target.id, Date.now());
+        void modelQuotaService.syncAccount(target, store, { force: isUrgent }).then((res) => {
+          if (!this.disposed && res.ok) this.deps.onStateUpdated();
+        }).catch(() => {});
+      }, isUrgent ? 1000 : 1500);
     });
     cooldownWatcher.start();
 
@@ -151,7 +180,15 @@ export class SchedulerCoordinator implements vscode.Disposable {
     if (store.count() > 0) {
       this.startupTimers.push(setTimeout(() => {
         if (this.disposed || !tryClaimSchedulerLeader()) return;
-        checkinService.batchSyncStatus(store.getAll(), store).then(() => this.deps.onStateUpdated()).catch(() => {});
+        checkinService.batchSyncStatus(store.getAll(), store)
+          .then(async () => {
+            if (this.disposed) return;
+            if (modelQuotaService) {
+              await modelQuotaService.syncAccounts(store.getAll(), store).catch(() => {});
+            }
+            if (!this.disposed) this.deps.onStateUpdated();
+          })
+          .catch(() => {});
       }, 2000));
     }
     if (cfg.get<boolean>('autoCheckin', true) && cfg.get<boolean>('autoCheckin.startupMakeup', true)) {
@@ -230,8 +267,11 @@ export class SchedulerCoordinator implements vscode.Disposable {
     this.quotaRefreshTimer = setInterval(async () => {
       if (this.disposed || !tryClaimSchedulerLeader()) return;
       try {
-        const { store, checkinService, usageTracker } = this.deps;
+        const { store, checkinService, modelQuotaService, usageTracker } = this.deps;
         await checkinService.batchSyncStatus(store.getAll(), store);
+        if (modelQuotaService && !this.disposed) {
+          await modelQuotaService.syncAccounts(store.getAll(), store).catch(() => {});
+        }
         const active = store.getActive();
         if (active && active.totalCredits !== undefined) {
           usageTracker.recordSnapshot(active, active.totalCredits, t('ut.snapshotSource'));
@@ -285,6 +325,10 @@ export class SchedulerCoordinator implements vscode.Disposable {
     if (this.tokenRefreshTimer) {
       clearTimeout(this.tokenRefreshTimer);
       this.tokenRefreshTimer = null;
+    }
+    if (this.modelQuotaHintTimer) {
+      clearTimeout(this.modelQuotaHintTimer);
+      this.modelQuotaHintTimer = null;
     }
 
     const { autoSwitcher, checkinScheduler, cooldownWatcher } = this.deps;

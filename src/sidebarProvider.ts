@@ -17,6 +17,7 @@ import { detectHostEdition } from './host';
 import { isCnAccount, extractEnterpriseInfo, isEnterpriseAccount } from './domain';
 import { PATHS } from './constants';
 import { loadCooldownEvents } from './cooldownLogWatcher';
+import { ModelQuotaService, resolveAccountModelStatuses } from './modelQuotaService';
 import { TokenLedger } from './tokenLedger';
 import { collectRestartWaitPids, buildRestartHelperSource, spawnIdeRestartHelper } from './restartHelper';
 import {
@@ -33,6 +34,7 @@ import { TaskOrchestrator } from './taskOrchestrator';
 export interface SidebarProviderOptions {
   onActiveSwitched?: (uid: string) => void;
   tokenLedger?: TokenLedger;
+  modelQuotaService?: ModelQuotaService;
 }
 
 const BOOL_SETTING_MAP: ReadonlyArray<readonly [string, string, boolean]> = [
@@ -75,6 +77,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   private growthTasks: GrowthTaskService;
   private usageTracker?: UsageTracker;
   private tokenLedger?: TokenLedger;
+  private modelQuotaService?: ModelQuotaService;
   private options?: SidebarProviderOptions;
   private taskOrchestrator: TaskOrchestrator;
   private isOperating: boolean = false;
@@ -102,6 +105,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     this.oauthService = oauthService;
     this.usageTracker = usageTracker;
     this.tokenLedger = options?.tokenLedger;
+    this.modelQuotaService = options?.modelQuotaService;
     this.options = options;
     this.growthTasks = new GrowthTaskService();
     this.taskOrchestrator = new TaskOrchestrator({
@@ -253,6 +257,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       ? Boolean((this.store as any).isLoadHealthy())
       : true;
 
+    const nowMs = Date.now();
     this._view.webview.postMessage({
       command: 'updateState',
       data: {
@@ -277,6 +282,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
             todayConsumed: usageSummary?.perAccountConsumed[acc.id] ?? 0,
             todayGrants: usageSummary?.perAccountGrants[acc.id] ?? 0,
             tokenStats: tokenLedgerSummary?.perAccount[acc.uid] || null,
+            modelStatuses: cooldownEvents ? resolveAccountModelStatuses(cooldownEvents, acc.uid, nowMs, acc.enterpriseId) : [],
             basePackage: basePkg, activityPackage: actPkg,
             checkinStreak: acc.checkinStreak ?? 0, todayCheckedIn: isTodayCheckedIn(acc),
             rateLimitUntil: acc.rateLimitUntil, lastUsed: acc.lastUsed,
@@ -323,6 +329,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         if (target.uid) {
           try { acquireLock(target.uid); } catch {}
           this.options?.onActiveSwitched?.(target.uid);
+        }
+        if (this.modelQuotaService) {
+          void this.modelQuotaService.syncAccount(target, this.store).then((r) => {
+            if (r.ok) this.schedulePostState(50);
+          }).catch(() => {});
         }
         this.sendNotify('success', t('msg.switched', label));
       } else {
@@ -496,9 +507,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     if (!target) { this.sendNotify('error', t('err.targetMissing')); return; }
     try {
       await this.checkinService.syncAccountStatus(target, this.store);
+      const latest = this.store.get(accountId) || target;
+      if (this.modelQuotaService) {
+        await this.modelQuotaService.syncAccount(latest, this.store, { force: true }).catch(() => {});
+      }
       this.refreshUsageStats(false);
       this.postStateToWebview();
-      this.sendNotify('success', t('msg.refreshOneDone', this.displayLabel(target)));
+      this.sendNotify('success', t('msg.refreshOneDone', this.displayLabel(latest)));
     } catch (err: any) {
       this.sendNotify('error', t('err.refreshFailed', err?.message || String(err)));
     }
@@ -521,6 +536,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         report = await this.checkinService.batchSyncStatusDetailed(this.store.getAll(), this.store);
       } else {
         await this.checkinService.batchSyncStatus(this.store.getAll(), this.store);
+      }
+      if (this.modelQuotaService) {
+        await this.modelQuotaService.syncAccounts(this.store.getAll(), this.store, { force: true }).catch(() => {});
       }
       this.refreshUsageStats(true);
       void this.tokenLedger?.getSummary(true).then(() => this.schedulePostState(50)).catch(() => {});

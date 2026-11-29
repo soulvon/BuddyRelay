@@ -8,9 +8,10 @@ import { readHostLoginUid } from './hostSession';
 const { PATHS } = constants;
 
 /**
- * 模型级 429 冷却的被动记录。
- * 监听宿主日志追加、解析新增行、按 uid + model 加锁原子落盘；
- * 不向服务端发任何探测请求，事件行严格锚定「时间戳 [error] 模块名」行首防对话复述误判。
+ * 模型级 429 冷却与 5.0.0 运行态信号的被动监听。
+ * - 兼容 CodeBuddy 4.x ([ResultHandler.handleError] errorMessage) 与 5.0.0 ([AgentSessionManager] execute ERROR) 双版本日志
+ * - 所有事件行严格锚定「时间戳 [级别] 模块名」行首防对话复述误判，解析错误仅打日志不冒泡
+ * - 5.0.0 运行期增量出现 execute SUCCESS / rate-limit/progress 时发轻量 quotaHint / usageLog，驱动低频按需同步
  */
 
 export interface CooldownEvent {
@@ -20,8 +21,28 @@ export interface CooldownEvent {
   requestId: string;
 }
 
+export interface ModelQuotaSnapshot {
+  modelId: string;
+  usedPercent: number;
+  remainPercent: number;
+  resetAt: number;
+  exhausted: boolean;
+  status: 'exhausted' | 'low' | 'normal' | 'unused';
+  sharedModels?: string[];
+  updatedAt: number;
+}
+
+export interface ModelQuotaMeta {
+  updatedAt: number;
+  source: 'api';
+  unsupported?: boolean;
+  error?: string;
+}
+
 export interface CooldownEventFile {
   byUid: Record<string, Record<string, CooldownEvent>>;
+  quotaByUid?: Record<string, Record<string, ModelQuotaSnapshot>>;
+  quotaMetaByUid?: Record<string, ModelQuotaMeta>;
   seenRequestIds: string[];
   updatedAt: number;
   modelNames: Record<string, string>;
@@ -33,30 +54,43 @@ export interface ParsedErrorLine {
   message: string;
   requestId: string;
   hitAt: number;
+  conversationId?: string;
 }
 
 const ERROR_MARKER = '[ResultHandler.handleError] errorMessage ';
 const USAGE_LOG_MARKER = 'Agent execution successful with usage:';
 const EVENT_LINE_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \[error\] \[ResultHandler\.handleError\] errorMessage /;
+const V5_ERROR_LINE_RE = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}\.\d+) \[error\] \[AgentSessionManager\] execute ERROR:\s*conversationId=([^,\s]+),\s*errorCode=(\d+),\s*traceId=([^,\s]*),\s*message=(.+)$/;
+const V5_SESSION_MODEL_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \[info\] \[IdeAgentSessionManager\] session config synced conversation=([^\s]+)\s+model=([^\s]+)/;
+const V5_EXECUTE_SUCCESS_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \[info\] \[AgentSessionManager\] execute SUCCESS:/;
+const V5_RATE_LIMIT_PROGRESS_RE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \[info\] \[HTTP STATUS\] end POST \/v2\/chat\/rate-limit\/progress \| Status: 200/;
 const RATE_LIMIT_CODE = 6004;
 const MAX_SEEN = 200;
 const RATE_LIMIT_NOTIFY_MAX_AGE_MS = 5 * 60 * 1000;
-const RESET_PATTERN = /(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})\s+UTC([+-])(\d{1,2})(?::(\d{2}))?/;
+const QUOTA_STALE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+const RESET_PATTERN = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\s+UTC([+-])(\d{1,2})(?::(\d{2}))?)?/;
 const UID_PATTERNS = [/identity=\{"uid":"([0-9a-f-]{36})"/, /currentUid:\s*([0-9a-f-]{36})/];
 const SESSION_DIR_PATTERN = /^\d{8}T\d{6}$/;
 
-/** 把「2026-11-05 22:48:00 UTC+8」换算成 epoch 毫秒；解析不出来必须抛错 */
+/** 把「2026-11-05 22:48:00 UTC+8」（或 5.0.0 省略后缀按 UTC+8）换算成 epoch 毫秒；解析不出来必须抛错 */
 export function parseResetAt(msg: string): number {
   const m = RESET_PATTERN.exec(msg || '');
   if (!m) throw new Error(`429 响应里没有可解析的重置时刻: ${msg}`);
   const [, ys, mos, ds, hs, mis, ss, sign, offH, offM] = m;
-  const offsetMinutes = (Number(offH) * 60 + Number(offM || 0)) * (sign === '+' ? 1 : -1);
+  const offsetMinutes = sign
+    ? (Number(offH) * 60 + Number(offM || 0)) * (sign === '+' ? 1 : -1)
+    : 8 * 60;
   const epoch = Date.UTC(Number(ys), Number(mos) - 1, Number(ds), Number(hs), Number(mis), Number(ss)) - offsetMinutes * 60_000;
   if (!Number.isFinite(epoch)) throw new Error(`429 响应里的重置时刻不是有效时间: ${msg}`);
   return epoch;
 }
 
-/** 解析宿主日志 errorMessage 行；非标准 [error] 行首返回 null，损坏 JSON 抛错 */
+function parseLocalLogTimestamp(datePart: string, timePart: string): number {
+  const ts = Date.parse(`${datePart}T${timePart}`);
+  return Number.isFinite(ts) ? ts : Date.now();
+}
+
+/** 解析 4.x 宿主日志 errorMessage 行；非标准 [error] 行首返回 null，损坏 JSON 抛错 */
 export function parseErrorLine(line: string): ParsedErrorLine | null {
   if (!EVENT_LINE_RE.test(line)) return null;
   const raw = line.slice(line.indexOf(ERROR_MARKER) + ERROR_MARKER.length).trim();
@@ -75,6 +109,41 @@ export function parseErrorLine(line: string): ParsedErrorLine | null {
     requestId: String(e.requestId || obj.requestId || ''),
     hitAt: Number(obj.createTime) || Date.now()
   };
+}
+
+/** 解析 CodeBuddy 5.0.0 [AgentSessionManager] execute ERROR 行；严格锚定行首防对话复述污染 */
+export function parseV5ErrorLine(
+  line: string,
+  conversationModels?: ReadonlyMap<string, string>,
+  fallbackModel: string = ''
+): ParsedErrorLine | null {
+  const m = V5_ERROR_LINE_RE.exec(line);
+  if (!m) return null;
+  const [, datePart, timePart, conversationId, codeStr, traceId, message] = m;
+  const code = Number(codeStr);
+  if (!Number.isFinite(code)) return null;
+  const mappedModel = (conversationModels?.get(conversationId) || fallbackModel || '').trim();
+  const hitAt = parseLocalLogTimestamp(datePart, timePart);
+  const reqKey = traceId && traceId !== 'undefined'
+    ? traceId
+    : `v5:${conversationId}:${datePart}T${timePart}`;
+  return {
+    code,
+    model: mappedModel,
+    message: message.trim(),
+    requestId: reqKey,
+    hitAt,
+    conversationId
+  };
+}
+
+export function extractV5SessionModel(line: string): { conversationId: string; modelId: string } | null {
+  const m = V5_SESSION_MODEL_RE.exec(line);
+  if (!m) return null;
+  const conversationId = m[1].trim();
+  const modelId = m[2].trim();
+  if (!conversationId || !modelId || modelId.startsWith('custom-local:')) return null;
+  return { conversationId, modelId };
 }
 
 export function extractUid(line: string): string {
@@ -96,24 +165,50 @@ function validateCooldownFile(parsed: any): CooldownEventFile {
   if (parsed.modelNames !== undefined && (!parsed.modelNames || typeof parsed.modelNames !== 'object')) {
     throw new Error('模型冷却记录里的显示名表结构异常');
   }
+  if (parsed.quotaByUid !== undefined && (!parsed.quotaByUid || typeof parsed.quotaByUid !== 'object' || Array.isArray(parsed.quotaByUid))) {
+    throw new Error('模型冷却记录里的免费额度快照结构异常');
+  }
+  if (parsed.quotaMetaByUid !== undefined && (!parsed.quotaMetaByUid || typeof parsed.quotaMetaByUid !== 'object' || Array.isArray(parsed.quotaMetaByUid))) {
+    throw new Error('模型冷却记录里的免费额度元数据异常');
+  }
   parsed.modelNames = parsed.modelNames || {};
+  parsed.quotaByUid = parsed.quotaByUid || {};
+  parsed.quotaMetaByUid = parsed.quotaMetaByUid || {};
   return parsed as CooldownEventFile;
 }
 
 export function loadCooldownEvents(): CooldownEventFile {
   const res = readJsonFileSafe<any>(PATHS.COOLDOWN_EVENTS_FILE);
-  if (res.status === 'missing') return { byUid: {}, seenRequestIds: [], updatedAt: 0, modelNames: {} };
+  if (res.status === 'missing') {
+    return { byUid: {}, quotaByUid: {}, quotaMetaByUid: {}, seenRequestIds: [], updatedAt: 0, modelNames: {} };
+  }
   if (res.status === 'error') throw res.error;
   return validateCooldownFile(res.data);
 }
 
-function pruneAndSaveCooldownEvents(file: CooldownEventFile): CooldownEventFile {
+export function pruneAndSaveCooldownEvents(file: CooldownEventFile): CooldownEventFile {
   const now = Date.now();
   for (const uid of Object.keys(file.byUid)) {
     for (const model of Object.keys(file.byUid[uid])) {
       if (!(file.byUid[uid][model].resetAt > now)) delete file.byUid[uid][model];
     }
     if (Object.keys(file.byUid[uid]).length === 0) delete file.byUid[uid];
+  }
+  if (file.quotaByUid) {
+    for (const uid of Object.keys(file.quotaByUid)) {
+      const map = file.quotaByUid[uid];
+      if (!map || typeof map !== 'object') {
+        delete file.quotaByUid[uid];
+        continue;
+      }
+      for (const model of Object.keys(map)) {
+        const snap = map[model];
+        const expiredByReset = snap && snap.resetAt > 0 && snap.resetAt <= now;
+        const staleWithoutReset = snap && !(snap.resetAt > 0) && now - (snap.updatedAt || 0) > QUOTA_STALE_MAX_AGE_MS;
+        if (!snap || expiredByReset || staleWithoutReset) delete map[model];
+      }
+      if (Object.keys(map).length === 0) delete file.quotaByUid[uid];
+    }
   }
   file.seenRequestIds = file.seenRequestIds.slice(-MAX_SEEN);
   file.updatedAt = now;
@@ -152,6 +247,8 @@ export class CooldownLogWatcher extends EventEmitter {
   private offsets = new Map<string, number>();
   private tails = new Map<string, string>();
   private uids = new Map<string, string>();
+  private conversationModels = new Map<string, Map<string, string>>();
+  private lastModels = new Map<string, string>();
   private knownFiles = new Set<string>();
   private pendingFiles = new Set<string>();
   private pendingTimer: NodeJS.Timeout | null = null;
@@ -196,7 +293,7 @@ export class CooldownLogWatcher extends EventEmitter {
       const dir = path.join(sessionDir, w, 'exthost', 'Tencent-Cloud.coding-copilot');
       if (!fs.existsSync(dir)) continue;
       for (const name of fs.readdirSync(dir)) {
-        if (!name.endsWith('.log')) continue;
+        if (!name.endsWith('.log') || name.startsWith('agent-harness-')) continue;
         const file = path.join(dir, name);
         if (this.knownFiles.has(file)) continue;
         this.knownFiles.add(file);
@@ -216,7 +313,7 @@ export class CooldownLogWatcher extends EventEmitter {
     this.watchedDirs.add(dir);
     try {
       const watcher = fs.watch(dir, (_evt, filename) => {
-        if (!filename || filename.endsWith('.log')) {
+        if (!filename || (filename.endsWith('.log') && !filename.startsWith('agent-harness-'))) {
           this.scheduleConsume(filename ? path.join(dir, filename) : file);
         }
       });
@@ -277,7 +374,7 @@ export class CooldownLogWatcher extends EventEmitter {
     const tail = lines.pop() || '';
     this.tails.set(file, tail.length > 16384 ? '' : tail);
     for (const line of lines) this.processLine(file, line, allowRateLimitEmit);
-    if (initial && EVENT_LINE_RE.test(tail) && /\}\s*$/.test(tail)) {
+    if (initial && ((EVENT_LINE_RE.test(tail) && /\}\s*$/.test(tail)) || V5_ERROR_LINE_RE.test(tail))) {
       this.processLine(file, tail, allowRateLimitEmit);
       this.tails.set(file, '');
     }
@@ -287,18 +384,51 @@ export class CooldownLogWatcher extends EventEmitter {
     const uid = extractUid(line);
     if (uid) this.uids.set(file, uid);
     this.learnModelName(line);
-    if (allowRateLimitEmit && line.includes(USAGE_LOG_MARKER)) {
-      this.emit('usageLog', { file, uid: this.uids.get(file) || '' });
-    }
-    if (!EVENT_LINE_RE.test(line)) return;
 
-    let parsed: ParsedErrorLine | null;
-    try {
-      parsed = parseErrorLine(line);
-    } catch (err: any) {
-      console.warn('[BuddyRelay] 宿主 429 事件行解析失败（已跳过，不影响其他行）:', err.message);
+    const v5Model = extractV5SessionModel(line);
+    if (v5Model) {
+      let map = this.conversationModels.get(file);
+      if (!map) {
+        map = new Map<string, string>();
+        this.conversationModels.set(file, map);
+      }
+      map.set(v5Model.conversationId, v5Model.modelId);
+      if (map.size > 100) {
+        const oldest = map.keys().next().value;
+        if (oldest) map.delete(oldest);
+      }
+      this.lastModels.set(file, v5Model.modelId);
+    }
+
+    if (allowRateLimitEmit) {
+      const currentUid = this.uids.get(file) || '';
+      if (line.includes(USAGE_LOG_MARKER)) {
+        this.emit('usageLog', { file, uid: currentUid });
+      } else if (V5_EXECUTE_SUCCESS_RE.test(line)) {
+        this.emit('usageLog', { file, uid: currentUid });
+        this.emit('quotaHint', { file, uid: currentUid, reason: 'execute_success' });
+      } else if (V5_RATE_LIMIT_PROGRESS_RE.test(line)) {
+        this.emit('quotaHint', { file, uid: currentUid, reason: 'rate_limit_progress' });
+      }
+    }
+
+    let parsed: ParsedErrorLine | null = null;
+    if (EVENT_LINE_RE.test(line)) {
+      try {
+        parsed = parseErrorLine(line);
+      } catch (err: any) {
+        console.warn('[BuddyRelay] 宿主 429 事件行解析失败（已跳过，不影响其他行）:', err.message);
+        return;
+      }
+    } else if (V5_ERROR_LINE_RE.test(line)) {
+      parsed = parseV5ErrorLine(line, this.conversationModels.get(file), this.lastModels.get(file) || '');
+      if (allowRateLimitEmit) {
+        this.emit('quotaHint', { file, uid: this.uids.get(file) || '', reason: 'execute_error' });
+      }
+    } else {
       return;
     }
+
     if (!parsed || parsed.code !== RATE_LIMIT_CODE) return;
     try {
       this.record(parsed, file, allowRateLimitEmit);
@@ -381,6 +511,8 @@ export class CooldownLogWatcher extends EventEmitter {
     this.offsets.clear();
     this.tails.clear();
     this.uids.clear();
+    this.conversationModels.clear();
+    this.lastModels.clear();
     this.pendingFiles.clear();
     if (this.pendingTimer) { clearTimeout(this.pendingTimer); this.pendingTimer = null; }
     this.started = false;

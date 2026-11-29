@@ -979,6 +979,10 @@ body.vscode-light .grid-enterprise-chip {
   color: var(--muted);
   opacity: 0.85;
 }
+.grid-cooldown-empty.is-error {
+  color: var(--gh-red, #cf222e);
+  opacity: 1;
+}
 .grid-cooldown-row {
   display: flex;
   align-items: baseline;
@@ -998,7 +1002,19 @@ body.vscode-light .grid-enterprise-chip {
 .grid-cooldown-time {
   flex-shrink: 0;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   color: var(--gh-orange, #d97706);
+}
+.grid-cooldown-time.is-exhausted {
+  color: var(--gh-red, #cf222e);
+  font-weight: 500;
+}
+.grid-cooldown-time.is-low {
+  color: var(--gh-orange, #d97706);
+  font-weight: 500;
+}
+.grid-cooldown-time.is-normal {
+  color: var(--muted);
 }
 
 /* ═══════ Quotas & Extra Info ═══════ */

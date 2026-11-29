@@ -13,6 +13,7 @@ import { initAccountLock, acquireLock, releaseLock, startHeartbeat, stopHeartbea
 import { UsageTracker } from './usageTracker';
 import { SessionHealer } from './sessionHealer';
 import { CooldownLogWatcher } from './cooldownLogWatcher';
+import { ModelQuotaService } from './modelQuotaService';
 import { SchedulerCoordinator } from './schedulerCoordinator';
 import { TokenLedger } from './tokenLedger';
 import { formatAccountLabel } from './importExportService';
@@ -36,6 +37,7 @@ export async function activate(context: vscode.ExtensionContext) {
   });
   const oauthService = new OAuthService();
   const checkinService = new CheckinService(undefined, oauthService);
+  const modelQuotaService = new ModelQuotaService({ checkinService, appRoot: vscode.env.appRoot });
   const importer = new CockpitImporter();
   const usageTracker = new UsageTracker();
   const tokenLedger = new TokenLedger();
@@ -54,7 +56,8 @@ export async function activate(context: vscode.ExtensionContext) {
   if (defaultPrivacy && !store.getPrivacyMode()) store.setPrivacyMode(true).catch(() => {});
 
   const sidebarProvider = new SidebarProvider(
-    context.extensionUri, store, switcher, checkinService, importer, oauthService, usageTracker, { tokenLedger }
+    context.extensionUri, store, switcher, checkinService, importer, oauthService, usageTracker,
+    { tokenLedger, modelQuotaService }
   );
   sidebarProviderInstance = sidebarProvider;
   statusBarManager = new StatusBarManager(
@@ -82,7 +85,7 @@ export async function activate(context: vscode.ExtensionContext) {
   registerCommands(context, store, switcher, sidebarProvider);
 
   schedulerCoordinator = new SchedulerCoordinator({
-    store, switcher, checkinService, autoSwitcher, checkinScheduler, cooldownWatcher, usageTracker, tokenLedger,
+    store, switcher, checkinService, autoSwitcher, checkinScheduler, cooldownWatcher, usageTracker, tokenLedger, modelQuotaService,
     onStateUpdated: refreshUi,
     onNotify: (level: 'success' | 'info' | 'warn' | 'error', message: string, detail?: string) =>
       sidebarProvider.sendNotify(level === 'info' ? 'success' : level, message, detail),

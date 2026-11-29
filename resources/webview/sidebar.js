@@ -34,6 +34,7 @@
 
   let lastCardsFingerprint = '';
   let lastCooldownEvents = null;
+  let lastCooldownEventsError = '';
   let lastUsageRecords = [];
   let lastUsageSummary = null;
   let lastUsageFingerprint = '';
@@ -1022,6 +1023,7 @@
         switchingId, switchingId ? switchElapsed : 0, checkingId,
         Array.from(refreshingIds).sort().join(','),
         (currentLockedUids || []).join(','),
+        lastCooldownEventsError || '',
         JSON.stringify(lastCooldownEvents ? lastCooldownEvents.byUid || {} : {}),
         list.map((a) => [
           a.id, a.uid, a.displayName || '', a.nickname, a.email, a.status, a.isActive ? 1 : 0,
@@ -1029,6 +1031,7 @@
           a.totalCredits, a.todayConsumed, a.todayGrants, a.todayCheckedIn ? 1 : 0,
           a.checkinStreak, a.notes || '', (a.tags || []).join('|'),
           a.tokenStats ? [a.tokenStats.todayTokens, a.tokenStats.todayCostUsd, a.tokenStats.totalTokens, a.tokenStats.totalCalls].join('/') : '',
+          Array.isArray(a.modelStatuses) ? a.modelStatuses.map((s) => [s.modelId, s.status, s.remainPercent, s.resetAt].join('/')).join(',') : '',
           a.basePackage ? a.basePackage.remain + '/' + a.basePackage.total : '',
           a.activityPackage ? a.activityPackage.remain + '/' + a.activityPackage.total : ''
         ].join(':')).join(';')
@@ -1118,19 +1121,57 @@
         const isRefreshingThis = refreshingIds.has(acc.id);
         const statusToggleBtn = '<button type="button" class="status-switch ' + (isDisabled ? 'is-off' : 'is-on') + '" data-action="toggleStatus" data-id="' + safeId + '" title="' + escAttr(isDisabled ? t('js.enableTitle') : t('js.disableTitle')) + '" aria-label="' + escAttr(isDisabled ? t('js.ariaEnable') : t('js.ariaDisable')) + '"><span class="status-switch-thumb"></span></button>';
 
+        const nowMs = Date.now();
         const cdNameMap = (lastCooldownEvents && lastCooldownEvents.modelNames) || {};
-        const cdEvents = (lastCooldownEvents && lastCooldownEvents.byUid) ? lastCooldownEvents.byUid[acc.uid] : null;
-        const cdRows = cdEvents
-          ? Object.keys(cdEvents).filter((m) => cdEvents[m] && cdEvents[m].resetAt > Date.now()).map((m) => {
-            const ev = cdEvents[m];
-            const label = cdNameMap[m] || m;
-            const detail = t('cooldown.detail', fmtCooldownTime(ev.hitAt), fmtCooldownTime(ev.resetAt));
-            return '<div class="grid-cooldown-row" title="' + escAttr(label + '  ' + detail) + '">'
-              + '<span class="grid-cooldown-model">' + escHtml(label) + '</span>'
-              + '<span class="grid-cooldown-time">' + escHtml(t('cooldown.until', fmtCooldownTime(ev.resetAt))) + '</span></div>';
-          })
-          : [];
-        const cooldownHtml = '<div class="grid-cooldown-block">' + (cdRows.length > 0 ? cdRows.join('') : '<span class="grid-cooldown-empty">' + escHtml(t('cooldown.normal')) + '</span>') + '</div>';
+        let resolvedStatuses = [];
+        if (Array.isArray(acc.modelStatuses)) {
+          resolvedStatuses = acc.modelStatuses.filter((s) => s && !(s.resetAt > 0 && s.resetAt <= nowMs));
+        } else {
+          const cdEvents = (lastCooldownEvents && lastCooldownEvents.byUid) ? lastCooldownEvents.byUid[acc.uid] : null;
+          if (cdEvents) {
+            resolvedStatuses = Object.keys(cdEvents)
+              .filter((m) => cdEvents[m] && cdEvents[m].resetAt > nowMs)
+              .map((m) => ({
+                modelId: m,
+                displayName: cdNameMap[m] || m,
+                status: 'exhausted',
+                remainPercent: 0,
+                usedPercent: 100,
+                resetAt: cdEvents[m].resetAt,
+                hitAt: cdEvents[m].hitAt,
+                source: 'log'
+              }));
+          }
+        }
+        const cdRows = resolvedStatuses.map((item) => {
+          const label = item.displayName || cdNameMap[item.modelId] || item.modelId;
+          const resetLabel = item.resetAt > 0 ? fmtCooldownTime(item.resetAt) : '';
+          let statusText = '';
+          let detail = '';
+          let toneCls = 'is-normal';
+          if (item.status === 'exhausted') {
+            toneCls = 'is-exhausted';
+            statusText = resetLabel ? t('cooldown.until', resetLabel) : t('cooldown.exhaustedNoTime');
+            detail = (item.hitAt && resetLabel)
+              ? t('cooldown.detail', fmtCooldownTime(item.hitAt), resetLabel)
+              : (resetLabel ? t('cooldown.exhaustedDetail', resetLabel) : t('cooldown.exhaustedNoTime'));
+          } else {
+            toneCls = item.status === 'low' ? 'is-low' : 'is-normal';
+            statusText = resetLabel
+              ? t('cooldown.remainWithReset', item.remainPercent, resetLabel)
+              : t('cooldown.remainOnly', item.remainPercent);
+            detail = resetLabel
+              ? t('cooldown.remainDetail', item.remainPercent, resetLabel)
+              : t('cooldown.remainDetailNoTime', item.remainPercent);
+          }
+          return '<div class="grid-cooldown-row" title="' + escAttr(label + '  ' + detail) + '">'
+            + '<span class="grid-cooldown-model">' + escHtml(label) + '</span>'
+            + '<span class="grid-cooldown-time ' + toneCls + '">' + escHtml(statusText) + '</span></div>';
+        });
+        const cooldownEmptyHtml = lastCooldownEventsError
+          ? '<span class="grid-cooldown-empty is-error" title="' + escAttr(lastCooldownEventsError) + '">' + escHtml(t('cooldown.readError')) + '</span>'
+          : '<span class="grid-cooldown-empty">' + escHtml(t('cooldown.normal')) + '</span>';
+        const cooldownHtml = '<div class="grid-cooldown-block">' + (cdRows.length > 0 ? cdRows.join('') : cooldownEmptyHtml) + '</div>';
 
         const basePct = Math.max(0, Math.min(100, Number(base.percent || 0)));
         const actPct = Math.max(0, Math.min(100, Number(act.percent || 0)));
@@ -2270,6 +2311,7 @@
       currentAccounts = accounts || [];
       currentLockedUids = Array.isArray(backendLockedUids) ? backendLockedUids : [];
       if (msg.data.cooldownEvents !== undefined) lastCooldownEvents = msg.data.cooldownEvents;
+      lastCooldownEventsError = msg.data.cooldownEventsError || '';
       if (msg.data.tokenLedger !== undefined) lastTokenLedger = msg.data.tokenLedger;
       if (msg.data.cooldownEventsError) showToast(t('cooldown.readError') + ': ' + msg.data.cooldownEventsError, 'error');
       stopUsageRefreshSpin();
