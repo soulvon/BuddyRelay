@@ -1146,32 +1146,42 @@
         const cdRows = resolvedStatuses.map((item) => {
           const label = item.displayName || cdNameMap[item.modelId] || item.modelId;
           const resetLabel = item.resetAt > 0 ? fmtCooldownTime(item.resetAt) : '';
-          let statusText = '';
+          const remainPct = Math.max(0, Math.min(100, Number(item.remainPercent || 0)));
+          let stateText = '';
+          let resetText = '';
           let detail = '';
           let toneCls = 'is-normal';
           if (item.status === 'exhausted') {
             toneCls = 'is-exhausted';
-            statusText = resetLabel ? t('cooldown.until', resetLabel) : t('cooldown.exhaustedNoTime');
+            stateText = t('cooldown.exhaustedTag');
+            resetText = resetLabel ? t('cooldown.resetAtShort', resetLabel) : t('cooldown.exhaustedNoTime');
             detail = (item.hitAt && resetLabel)
               ? t('cooldown.detail', fmtCooldownTime(item.hitAt), resetLabel)
               : (resetLabel ? t('cooldown.exhaustedDetail', resetLabel) : t('cooldown.exhaustedNoTime'));
           } else {
             toneCls = item.status === 'low' ? 'is-low' : 'is-normal';
-            statusText = resetLabel
-              ? t('cooldown.remainWithReset', item.remainPercent, resetLabel)
-              : t('cooldown.remainOnly', item.remainPercent);
+            stateText = t('cooldown.remainOnly', remainPct);
+            resetText = resetLabel ? t('cooldown.resetAtShort', resetLabel) : '';
             detail = resetLabel
-              ? t('cooldown.remainDetail', item.remainPercent, resetLabel)
-              : t('cooldown.remainDetailNoTime', item.remainPercent);
+              ? t('cooldown.remainDetail', remainPct, resetLabel)
+              : t('cooldown.remainDetailNoTime', remainPct);
           }
-          return '<div class="grid-cooldown-row" title="' + escAttr(label + '  ' + detail) + '">'
+          const barWidth = item.status === 'exhausted' ? 0 : remainPct;
+          return '<div class="grid-cooldown-item" title="' + escAttr(label + '  ' + detail) + '">'
+            + '<div class="grid-cooldown-row">'
             + '<span class="grid-cooldown-model">' + escHtml(label) + '</span>'
-            + '<span class="grid-cooldown-time ' + toneCls + '">' + escHtml(statusText) + '</span></div>';
+            + '<span class="grid-cooldown-time ' + toneCls + '">' + escHtml(stateText) + '</span>'
+            + '</div>'
+            + '<div class="grid-cooldown-sub">'
+            + '<div class="grid-cooldown-bar"><div class="grid-cooldown-bar-fill ' + toneCls + '" style="width:' + barWidth + '%"></div></div>'
+            + (resetText ? '<span class="grid-cooldown-reset">' + escHtml(resetText) + '</span>' : '')
+            + '</div>'
+            + '</div>';
         });
         const cooldownEmptyHtml = lastCooldownEventsError
           ? '<span class="grid-cooldown-empty is-error" title="' + escAttr(lastCooldownEventsError) + '">' + escHtml(t('cooldown.readError')) + '</span>'
           : '<span class="grid-cooldown-empty">' + escHtml(t('cooldown.normal')) + '</span>';
-        const cooldownHtml = '<div class="grid-cooldown-block">' + (cdRows.length > 0 ? cdRows.join('') : cooldownEmptyHtml) + '</div>';
+        const cooldownHtml = '<div class="grid-cooldown-block' + (cdRows.length === 0 ? ' is-empty' : '') + '">' + (cdRows.length > 0 ? cdRows.join('') : cooldownEmptyHtml) + '</div>';
 
         const basePct = Math.max(0, Math.min(100, Number(base.percent || 0)));
         const actPct = Math.max(0, Math.min(100, Number(act.percent || 0)));

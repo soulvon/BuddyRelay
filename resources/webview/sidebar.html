@@ -48,11 +48,11 @@
                 </div>
               </div>
               <div class="usage-stat-bar" id="usageDetails" role="button" tabindex="0" title="{{i:ui.usageDetailModalTitle}}">
-                <div style="display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:var(--vscode-foreground);">
+                <div class="usage-stat-title">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted);flex-shrink:0;" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
                   <span>{{i:ui.stats}}</span>
                 </div>
-                <div style="flex:1"></div>
+                <div class="usage-stat-spacer"></div>
                 <div id="usageSummaryBadge" class="usage-summary-badges" title="{{i:ui.usageSummaryTitle}}">
                   <span id="usageAwardedBadge" class="usage-badge-pill is-plus">{{i:js.gainedBadgePlain}}</span>
                   <span id="usageConsumedBadge" class="usage-badge-pill is-minus">{{i:js.consumedBadgePlain}}</span>
@@ -63,11 +63,11 @@
                 </button>
               </div>
               <div class="usage-stat-bar token-stat-bar" id="tokenStatsBar" role="button" tabindex="0" title="{{i:ui.tokenStatsTitle}}">
-                <div class="token-stat-title">
+                <div class="usage-stat-title token-stat-title">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color:var(--muted);flex-shrink:0;" aria-hidden="true"><path d="M3 3v18h18"/><rect x="7" y="12" width="3" height="6" rx="0.5"/><rect x="12" y="8" width="3" height="10" rx="0.5"/><rect x="17" y="5" width="3" height="13" rx="0.5"/></svg>
                   <span>{{i:ui.tokenStats}}</span>
                 </div>
-                <div style="flex:1"></div>
+                <div class="usage-stat-spacer"></div>
                 <div id="tokenSummaryBadges" class="usage-summary-badges">
                   <span id="todayTokensBadge" class="usage-badge-pill token-pill-emerald">0 tok</span>
                   <span id="todayCostBadge" class="usage-badge-pill token-pill-amber">$0.00</span>
@@ -589,7 +589,7 @@
                 <div><div class="settings-card-title">{{i:ui.updateSection}}</div><div class="settings-card-desc">{{i:ui.updateDesc}}</div></div>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                <span id="currentVersionTag" class="version-tag-pill">v1.4.5</span>
+                <span id="currentVersionTag" class="version-tag-pill">v1.4.6</span>
                 <button class="settings-action-btn btn-outline" id="btnManualCheckUpdate" type="button">{{i:ui.checkUpdateBtn}}</button>
               </div>
             </div>

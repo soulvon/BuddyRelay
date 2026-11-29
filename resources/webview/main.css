@@ -310,14 +310,15 @@ details > summary::marker {
 }
 
 .summary-stat {
-  padding: 9px 11px 10px !important;
+  padding: 8px 10px 9px !important;
   border-radius: var(--radius-md, 8px) !important;
   border: 1px solid var(--card-border) !important;
   background: var(--ui-surface-raised, rgba(255, 255, 255, 0.02)) !important;
   display: grid !important;
-  grid-template-columns: minmax(0, 1fr) auto !important;
+  grid-template-columns: minmax(0, 1fr) !important;
   align-items: center !important;
-  gap: 7px 6px !important;
+  gap: 5px !important;
+  min-width: 0 !important;
   min-height: 0 !important;
   transition: border-color 0.18s ease !important;
 }
@@ -330,7 +331,7 @@ details > summary::marker {
   grid-row: 1 !important;
   display: flex !important;
   align-items: center !important;
-  gap: 6px !important;
+  gap: 5px !important;
   min-width: 0 !important;
   margin-bottom: 0 !important;
 }
@@ -344,11 +345,11 @@ details > summary::marker {
   color: var(--tone-info, #6b8fb8) !important;
 }
 .summary-stat-label {
-  font-size: 12px !important;
+  font-size: 11.5px !important;
   font-weight: 600 !important;
   color: var(--vscode-foreground) !important;
   opacity: 0.9 !important;
-  line-height: 1 !important;
+  line-height: 1.2 !important;
   white-space: nowrap !important;
   overflow: hidden !important;
   text-overflow: ellipsis !important;
@@ -358,13 +359,13 @@ details > summary::marker {
 }
 .summary-stat .summary-bar {
   grid-column: 1 / -1 !important;
-  grid-row: 2 !important;
+  grid-row: 3 !important;
   display: block !important;
-  height: 5px !important;
-  margin: 0 !important;
+  height: 4px !important;
+  margin: 1px 0 0 !important;
   border-radius: 999px !important;
   background: color-mix(in srgb, var(--vscode-foreground) 9%, transparent) !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18) !important;
   overflow: hidden !important;
 }
 .summary-stat .summary-bar-fill {
@@ -380,21 +381,24 @@ details > summary::marker {
   background: var(--gh-red, #f85149) !important;
 }
 .summary-stat-footer {
-  grid-column: 2 !important;
-  grid-row: 1 !important;
+  grid-column: 1 !important;
+  grid-row: 2 !important;
   display: flex !important;
   align-items: baseline !important;
-  justify-content: flex-end !important;
-  gap: 4px !important;
+  justify-content: flex-start !important;
+  gap: 3px !important;
+  min-width: 0 !important;
   margin-top: 0 !important;
-  line-height: 1 !important;
+  line-height: 1.1 !important;
+  font-variant-numeric: tabular-nums !important;
 }
 .summary-stat-num {
-  font-size: 18px !important;
+  font-size: 16px !important;
   font-weight: 700 !important;
   color: var(--vscode-foreground) !important;
   line-height: 1 !important;
   letter-spacing: -0.02em !important;
+  white-space: nowrap !important;
 }
 #summaryDailyStat .summary-stat-num {
   color: var(--tone-ok, #4f9d7c) !important;
@@ -403,15 +407,47 @@ details > summary::marker {
   color: var(--tone-info, #6b8fb8) !important;
 }
 #summaryWeeklyNum {
-  font-size: 16.5px !important;
+  font-size: 15px !important;
 }
 .summary-stat-max {
-  font-size: 12px !important;
+  font-size: 11px !important;
   font-weight: 500 !important;
   color: var(--muted) !important;
   opacity: 0.78 !important;
   line-height: 1 !important;
   white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+}
+@media (min-width: 360px) {
+  .summary-stat {
+    padding: 9px 11px 10px !important;
+    grid-template-columns: minmax(0, 1fr) auto !important;
+    gap: 7px 6px !important;
+  }
+  .summary-stat-label {
+    font-size: 12px !important;
+  }
+  .summary-stat-footer {
+    grid-column: 2 !important;
+    grid-row: 1 !important;
+    justify-content: flex-end !important;
+    gap: 4px !important;
+  }
+  .summary-stat .summary-bar {
+    grid-row: 2 !important;
+    height: 5px !important;
+    margin: 0 !important;
+  }
+  .summary-stat-num {
+    font-size: 17.5px !important;
+  }
+  #summaryWeeklyNum {
+    font-size: 16px !important;
+  }
+  .summary-stat-max {
+    font-size: 12px !important;
+  }
 }
 
 /* ═══════ Usage Stat Bar & Pills ═══════ */
@@ -425,11 +461,51 @@ details > summary::marker {
   user-select: none;
   cursor: pointer;
 }
+.usage-stat-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.usage-stat-spacer {
+  flex: 1;
+  min-width: 4px;
+}
 .usage-summary-badges {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   white-space: nowrap;
+}
+@media (max-width: 329px) {
+  .usage-stat-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 5px 6px;
+    padding-top: 7px;
+  }
+  .usage-stat-bar .usage-stat-title {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .usage-stat-bar .usage-stat-spacer {
+    display: none;
+  }
+  .usage-stat-bar .usage-detail-btn {
+    grid-column: 2;
+    grid-row: 1;
+    min-height: 22px;
+  }
+  .usage-stat-bar .usage-summary-badges {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    flex-wrap: wrap;
+  }
 }
 .usage-badge-pill {
   font-size: 11px !important;
@@ -963,16 +1039,20 @@ body.vscode-light .grid-enterprise-chip {
   background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
 }
 
-/* 36px 模型冷却固定占位槽：保持同排相邻卡片等高 */
+/* 模型免费额度与冷却状态槽（与下方资源包同源微进度条） */
 .grid-cooldown-block {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 2px;
-  min-height: 36px;
-  margin: 4px 0 2px;
-  padding: 5px 0 2px;
+  gap: 6px;
+  min-height: 24px;
+  margin: 2px 0 1px;
+  padding: 6px 0 4px;
   border-top: 1px solid var(--card-border);
+}
+.grid-cooldown-block.is-empty {
+  min-height: 22px;
+  padding: 5px 0 2px;
 }
 .grid-cooldown-empty {
   font-size: 11px;
@@ -983,6 +1063,12 @@ body.vscode-light .grid-enterprise-chip {
   color: var(--gh-red, #cf222e);
   opacity: 1;
 }
+.grid-cooldown-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
 .grid-cooldown-row {
   display: flex;
   align-items: baseline;
@@ -990,10 +1076,11 @@ body.vscode-light .grid-enterprise-chip {
   gap: 8px;
   min-width: 0;
   font-size: 11px;
-  line-height: 1.45;
+  line-height: 1.35;
 }
 .grid-cooldown-model {
   color: var(--vscode-foreground);
+  font-weight: 500;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1003,18 +1090,54 @@ body.vscode-light .grid-enterprise-chip {
   flex-shrink: 0;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  color: var(--gh-orange, #d97706);
+  color: var(--tone-ok, #10b981);
+  font-weight: 500;
 }
 .grid-cooldown-time.is-exhausted {
   color: var(--gh-red, #cf222e);
-  font-weight: 500;
+  font-weight: 600;
 }
 .grid-cooldown-time.is-low {
-  color: var(--gh-orange, #d97706);
-  font-weight: 500;
+  color: var(--tone-warn, #d97706);
+  font-weight: 600;
 }
 .grid-cooldown-time.is-normal {
+  color: var(--tone-ok, #10b981);
+}
+.grid-cooldown-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.grid-cooldown-bar {
+  flex: 1;
+  min-width: 36px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--vscode-foreground) 9%, transparent);
+  overflow: hidden;
+}
+.grid-cooldown-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  transition: width 0.35s ease;
+  background: var(--tone-ok, #10b981);
+}
+.grid-cooldown-bar-fill.is-low {
+  background: var(--tone-warn, #f59e0b);
+}
+.grid-cooldown-bar-fill.is-exhausted {
+  background: var(--gh-red, #f85149);
+}
+.grid-cooldown-reset {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1.2;
   color: var(--muted);
+  opacity: 0.86;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ═══════ Quotas & Extra Info ═══════ */
@@ -1091,6 +1214,9 @@ body.vscode-light .grid-enterprise-chip {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  row-gap: 3px;
+  column-gap: 8px;
   font-size: 11px;
   color: var(--muted);
 }
@@ -1098,11 +1224,16 @@ body.vscode-light .grid-enterprise-chip {
   font-size: 11px;
   font-weight: 500;
   color: var(--vscode-foreground);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .grid-today-stats {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  margin-left: auto;
+  white-space: nowrap;
+  flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 .grid-today-stats .today-val { font-weight: 600; }
@@ -1936,12 +2067,8 @@ body.vscode-dark .toast {
   margin-top: 6px;
 }
 .token-stat-title {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--vscode-foreground);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .usage-badge-pill.token-pill-emerald {
   color: #34d399 !important;
