@@ -96,9 +96,17 @@ async function main() {
     JSON.stringify(unusedSnap)
   );
   check(
-    '服务端返回 code!=0 或缺 models 数组必须抛错而非假装空列表',
+    'Go 后端空批次返回 {"code":0,"data":{"models":null}} 解析为合法空数组',
+    (() => {
+      const parsed = mq.parseModelQuotaResponse(['deepseek-v4.1-flash'], { code: 0, msg: 'OK', data: { models: null } }, now);
+      return Array.isArray(parsed) && parsed.length === 0;
+    })()
+  );
+  check(
+    '服务端返回 code!=0 或缺 models 字段/类型非法必须抛错而非假装空列表',
     mustThrow(() => mq.parseModelQuotaResponse(['deepseek-v4.1-flash'], { code: 500, msg: 'err' }, now)) &&
-      mustThrow(() => mq.parseModelQuotaResponse(['deepseek-v4.1-flash'], { code: 0, data: {} }, now))
+      mustThrow(() => mq.parseModelQuotaResponse(['deepseek-v4.1-flash'], { code: 0, data: {} }, now)) &&
+      mustThrow(() => mq.parseModelQuotaResponse(['deepseek-v4.1-flash'], { code: 0, data: { models: 'bad' } }, now))
   );
 
   // ── [2] 多源模型目录发现 ──
@@ -114,10 +122,24 @@ async function main() {
       JSON.stringify({
         version: 1,
         data: {
+          productFeaturesConfig: {
+            ModelRateLimitCap: {
+              lines: [{ freeId: 'promo-cap-free', paidId: 'promo-cap-paid', displayName: 'Promo Cap Free', allowPaidSwitch: true }]
+            }
+          },
+          modelPromotions: [
+            {
+              id: 'promo-free-1', enabled: true,
+              badge: { label: '限时免费' }, discount: { factor: 0 },
+              modelIds: ['promo-free-2']
+            }
+          ],
           models: [
             { id: 'auto', name: 'Auto', vendor: 'v' },
             { id: 'custom-local:my-llm', name: 'My LLM', vendor: 'user' },
             { id: 'configurable-one', name: 'Custom', configurable: true },
+            { id: 'kling-video-v3', name: 'Kling Video', tags: ['text-to-video'] },
+            { id: 'codewise-rewrite', name: 'codewise-rewrite', vendor: 'tencent' },
             { id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash', vendor: 'f' },
             { id: 'new-free-model-x', name: 'New Free X', vendor: 'f' }
           ]
@@ -143,14 +165,19 @@ async function main() {
       extraModelNames: { 'legacy-free-1': 'Legacy Free 1' }
     });
     check(
-      '目录合并在线缓存 + product.json + 历史表 + 保底种子并过滤 auto/user/custom-local',
-      catalog.modelIds.includes('new-free-model-x') &&
+      '目录置顶采集 ModelRateLimitCap/限免活动模型，合并多源并过滤 auto/user/custom-local/生图生视频/内部辅助模型',
+      catalog.modelIds[0] === 'promo-cap-free' &&
+        catalog.modelIds.slice(0, 3).includes('promo-free-2') &&
+        catalog.modelIds.includes('new-free-model-x') &&
         catalog.modelIds.includes('hy4-preview') &&
         catalog.modelIds.includes('legacy-free-1') &&
         catalog.modelIds.includes('hy4flash-free') &&
         !catalog.modelIds.includes('auto') &&
         !catalog.modelIds.includes('custom-local:my-llm') &&
         !catalog.modelIds.includes('configurable-one') &&
+        !catalog.modelIds.includes('kling-video-v3') &&
+        !catalog.modelIds.includes('codewise-rewrite') &&
+        catalog.modelNames['promo-cap-free'] === 'Promo Cap Free' &&
         catalog.modelNames['new-free-model-x'] === 'New Free X' &&
         catalog.modelNames['hy4-preview'] === 'Hy4 preview',
       JSON.stringify(catalog)
@@ -227,6 +254,14 @@ async function main() {
       resolvedEnt.length === 1 && resolvedEnt[0].modelId === 'step-5-preview',
       JSON.stringify(resolvedEnt)
     );
+    const trackedPersonal = mq.resolveAccountTrackedFreeModels(mixedFile, uid, now);
+    check(
+      'resolveAccountTrackedFreeModels 返回全部每日限免模型（含满额 unused）并按 sharedModels 去重',
+      trackedPersonal.length === 4 &&
+        trackedPersonal.some((m) => m.modelId === 'kimi-k3-2' && m.status === 'unused' && m.remainPercent === 100) &&
+        trackedPersonal.filter((m) => m.displayName === 'Hy4 preview').length === 1,
+      JSON.stringify(trackedPersonal)
+    );
 
     // ── [4] 旧版 cooldown-events.json 向下兼容 ──
     console.log('\n[4/5] 旧版 cooldown-events.json 向下兼容');
@@ -272,6 +307,14 @@ async function main() {
       if (mode === '500') {
         res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ code: 500, msg: 'internal error' }));
+        return;
+      }
+      if (mode === 'null_second_batch') {
+        const hit = Array.isArray(body?.models) && body.models.includes('deepseek-v4.1-flash')
+          ? [{ model: 'deepseek-v4.1-flash', percent: 25, reset_at: mockResetSec }]
+          : null;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 0, msg: 'OK', data: { models: hit } }));
         return;
       }
       const returned = [];
@@ -349,6 +392,20 @@ async function main() {
         '同账号 10s 内普通同步命中去重缓存，force=true 正常发请求',
         afterDedupCalls === beforeDedupCalls && afterForceCalls > afterDedupCalls,
         `before=${beforeDedupCalls} dedup=${afterDedupCalls} force=${afterForceCalls}`
+      );
+
+      // 场景 B2: 多批中某批返回 data.models=null（Go nil slice）时整次同步仍成功且不丢已拉取项
+      mode = 'null_second_batch';
+      const rNullBatch = await svc.syncAccount({ ...acc, accessToken: 'fresh-tok' }, undefined, { force: true });
+      const afterNull = loadCooldownEvents();
+      const nullMeta = mq.resolveAccountModelQuotaMeta(afterNull, acc.uid);
+      check(
+        '部分批次返回 data.models=null 时整次同步成功，保留命中批次且 quotaMeta 无 error',
+        rNullBatch.ok &&
+          rNullBatch.items.length === 1 &&
+          rNullBatch.items[0].modelId === 'deepseek-v4.1-flash' &&
+          Boolean(nullMeta && !nullMeta.error),
+        JSON.stringify({ rNullBatch, nullMeta })
       );
 
       // 场景 C: 500 报错绝不清空已有有效 quotaByUid

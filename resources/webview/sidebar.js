@@ -1032,6 +1032,8 @@
           a.checkinStreak, a.notes || '', (a.tags || []).join('|'),
           a.tokenStats ? [a.tokenStats.todayTokens, a.tokenStats.todayCostUsd, a.tokenStats.totalTokens, a.tokenStats.totalCalls].join('/') : '',
           Array.isArray(a.modelStatuses) ? a.modelStatuses.map((s) => [s.modelId, s.status, s.remainPercent, s.resetAt].join('/')).join(',') : '',
+          Array.isArray(a.trackedFreeModels) ? a.trackedFreeModels.map((m) => [m.modelId, m.status, m.remainPercent].join('/')).join(',') : '',
+          a.modelQuotaError || '',
           a.basePackage ? a.basePackage.remain + '/' + a.basePackage.total : '',
           a.activityPackage ? a.activityPackage.remain + '/' + a.activityPackage.total : ''
         ].join(':')).join(';')
@@ -1178,10 +1180,37 @@
             + '</div>'
             + '</div>';
         });
-        const cooldownEmptyHtml = lastCooldownEventsError
-          ? '<span class="grid-cooldown-empty is-error" title="' + escAttr(lastCooldownEventsError) + '">' + escHtml(t('cooldown.readError')) + '</span>'
-          : '<span class="grid-cooldown-empty">' + escHtml(t('cooldown.normal')) + '</span>';
-        const cooldownHtml = '<div class="grid-cooldown-block' + (cdRows.length === 0 ? ' is-empty' : '') + '">' + (cdRows.length > 0 ? cdRows.join('') : cooldownEmptyHtml) + '</div>';
+        const shownIds = new Set(resolvedStatuses.map((s) => String(s.modelId || '').toLowerCase()));
+        const unusedFreeModels = Array.isArray(acc.trackedFreeModels)
+          ? acc.trackedFreeModels.filter((m) => m && m.status === 'unused' && !shownIds.has(String(m.modelId || '').toLowerCase()))
+          : [];
+        const unusedNamesList = unusedFreeModels.map((m) => m.displayName || cdNameMap[m.modelId] || m.modelId);
+        const unusedTip = unusedNamesList.length > 0 ? t('cooldown.freeFullTip', unusedNamesList.join('、')) : '';
+
+        let cooldownBodyHtml = '';
+        if (cdRows.length > 0) {
+          const othersNoteHtml = unusedFreeModels.length > 0
+            ? '<div class="grid-cooldown-note" title="' + escAttr(unusedTip) + '">' + escHtml(t('cooldown.freeFullOthers', unusedFreeModels.length)) + '</div>'
+            : '';
+          cooldownBodyHtml = cdRows.join('') + othersNoteHtml;
+        } else if (lastCooldownEventsError) {
+          cooldownBodyHtml = '<span class="grid-cooldown-empty is-error" title="' + escAttr(lastCooldownEventsError) + '">' + escHtml(t('cooldown.readError')) + '</span>';
+        } else if (acc.modelQuotaError && unusedFreeModels.length === 0) {
+          cooldownBodyHtml = '<span class="grid-cooldown-empty is-warn" title="' + escAttr(t('cooldown.syncErrorDetail', acc.modelQuotaError)) + '">' + escHtml(t('cooldown.syncError')) + '</span>';
+        } else if (unusedFreeModels.length === 1) {
+          cooldownBodyHtml = '<div class="grid-cooldown-summary" title="' + escAttr(unusedTip) + '">'
+            + '<span class="grid-cooldown-summary-label">' + escHtml(t('cooldown.freeFullOne', unusedNamesList[0])) + '</span>'
+            + '<span class="grid-cooldown-summary-val">' + escHtml(t('cooldown.freeFullTag')) + '</span>'
+            + '</div>';
+        } else if (unusedFreeModels.length > 1) {
+          cooldownBodyHtml = '<div class="grid-cooldown-summary" title="' + escAttr(unusedTip) + '">'
+            + '<span class="grid-cooldown-summary-label">' + escHtml(t('cooldown.freeFullMany', unusedFreeModels.length)) + '</span>'
+            + '<span class="grid-cooldown-summary-val">100%</span>'
+            + '</div>';
+        } else {
+          cooldownBodyHtml = '<span class="grid-cooldown-empty">' + escHtml(t('cooldown.normal')) + '</span>';
+        }
+        const cooldownHtml = '<div class="grid-cooldown-block' + (cdRows.length === 0 ? ' is-empty' : '') + '">' + cooldownBodyHtml + '</div>';
 
         const basePct = Math.max(0, Math.min(100, Number(base.percent || 0)));
         const actPct = Math.max(0, Math.min(100, Number(act.percent || 0)));

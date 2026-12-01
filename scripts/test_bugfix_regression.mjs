@@ -319,8 +319,11 @@ async function run() {
       /httpRequest<any>\([\s\S]{0,300}timeout:\s*15000[\s\S]{0,80}retries:\s*2/.test(utSrc)
     );
     check(
-      'UsageTracker 每月 1 号判断直接按字符串 YYYY-MM-DD 取日历日，不受 UTC 时区回退影响',
-      !utSrc.includes('new Date(today).getDate()') && /today\.slice\(8,\s*10\)/.test(utSrc)
+      'UsageTracker 资源包日期按 +08:00 显式解析且走真实 CycleStartTime 计量，无硬编码 1 号偏移',
+      !utSrc.includes('new Date(today).getDate()') &&
+      !utSrc.includes('firstDayBonus') &&
+      utSrc.includes('calculatePackDailyGrant') &&
+      utSrc.includes('T00:00:00+08:00')
     );
 
     const js = fs.readFileSync(path.join(ROOT, 'resources', 'webview', 'sidebar.js'), 'utf8');

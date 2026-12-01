@@ -17,7 +17,12 @@ import { detectHostEdition } from './host';
 import { isCnAccount, extractEnterpriseInfo, isEnterpriseAccount } from './domain';
 import { PATHS } from './constants';
 import { loadCooldownEvents } from './cooldownLogWatcher';
-import { ModelQuotaService, resolveAccountModelStatuses } from './modelQuotaService';
+import {
+  ModelQuotaService,
+  resolveAccountModelQuotaMeta,
+  resolveAccountModelStatuses,
+  resolveAccountTrackedFreeModels
+} from './modelQuotaService';
 import { TokenLedger } from './tokenLedger';
 import { collectRestartWaitPids, buildRestartHelperSource, spawnIdeRestartHelper } from './restartHelper';
 import {
@@ -241,8 +246,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     }
 
     this.refreshUsageStats(false);
-    const enabledCount = accounts.filter((a) => a.status !== 'disabled').length;
-    const usageSummary = this.usageTracker?.getDailySummary(enabledCount);
+    const enabledIds = accounts.filter((a) => a.status !== 'disabled').map((a) => a.id);
+    const usageSummary = this.usageTracker?.getDailySummary(enabledIds);
     const tokenLedgerSummary = this.tokenLedger?.getCachedSummary() ?? null;
     if (this.tokenLedger && !tokenLedgerSummary) {
       void this.tokenLedger.getSummary(false).then(() => this.schedulePostState(50)).catch(() => {});
@@ -283,6 +288,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
             todayGrants: usageSummary?.perAccountGrants[acc.id] ?? 0,
             tokenStats: tokenLedgerSummary?.perAccount[acc.uid] || null,
             modelStatuses: cooldownEvents ? resolveAccountModelStatuses(cooldownEvents, acc.uid, nowMs, acc.enterpriseId) : [],
+            trackedFreeModels: cooldownEvents ? resolveAccountTrackedFreeModels(cooldownEvents, acc.uid, nowMs, acc.enterpriseId) : [],
+            modelQuotaError: (() => {
+              if (!cooldownEvents) return '';
+              const meta = resolveAccountModelQuotaMeta(cooldownEvents, acc.uid, acc.enterpriseId);
+              return meta && !meta.unsupported && meta.error ? String(meta.error) : '';
+            })(),
             basePackage: basePkg, activityPackage: actPkg,
             checkinStreak: acc.checkinStreak ?? 0, todayCheckedIn: isTodayCheckedIn(acc),
             rateLimitUntil: acc.rateLimitUntil, lastUsed: acc.lastUsed,

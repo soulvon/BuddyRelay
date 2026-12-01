@@ -54,13 +54,14 @@ export interface DailyStats {
   fetchState: Record<string, { ts: number; fails: number }>;
 }
 
-const DAILY_STATS_SCHEMA = 3;
+const DAILY_STATS_SCHEMA = 4;
 const AUTO_FETCH_GAP_MS = 180_000;
 const FORCE_FETCH_GAP_MS = 10_000;
 const FAIL_BACKOFF_BASE_MS = 30_000;
 const FAIL_BACKOFF_MAX_MS = 600_000;
 const FETCH_CONCURRENCY = 2;
 const OFFICIAL_MAX_PAGES = 25;
+const RESOURCE_MAX_PAGES = 10;
 const MODEL_STATS_SCHEMA = 1;
 const MODEL_STATS_MAX_DAYS = 7;
 const MAX_RECORDS = 1000;
@@ -69,6 +70,74 @@ const CN_OFFSET_MS = 8 * 3600 * 1000;
 const round2 = (n: number): number => Math.round(n * 100) / 100;
 const sumValues = (map: Record<string, number>): number =>
   round2(Object.values(map).reduce((s, v) => s + (Number(v) || 0), 0));
+
+/**
+ * 解析官方资源包中的时间字段（支持毫秒时间戳、秒级时间戳、ISO 字符串及无时区 YYYY-MM-DD HH:mm:ss 按 UTC+8 解析）
+ */
+export function parsePackTimeMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw >= 1e12 ? Math.round(raw) : (raw >= 1e9 ? Math.round(raw * 1000) : null);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n >= 1e12 ? Math.round(n) : (n >= 1e9 ? Math.round(n * 1000) : null);
+    }
+    const localMatch = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?$/.exec(trimmed);
+    if (localMatch) {
+      const [, y, m, d, hh, mm, ss] = localMatch;
+      const ms = Date.UTC(Number(y), Number(m) - 1, Number(d), Number(hh) - 8, Number(mm), Number(ss));
+      return Number.isFinite(ms) ? ms : null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function readPackCapacity(pack: Record<string, any>): number {
+  const candidates = [
+    pack?.CycleCapacitySizePrecise,
+    pack?.CycleCapacitySize,
+    pack?.CapacitySizePrecise,
+    pack?.CapacitySize
+  ];
+  for (const v of candidates) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
+/**
+ * 统计指定 CN 日历日内官方资源包的真实新增/周期重置到账容量
+ * - CreateTime 落在当日：新发放资源包（每日签到、运营活动、成长任务、首次开通包）
+ * - CycleStartTime 落在当日：周期重置资源包（每月 1 号基础体验包重置、订阅套餐周期续期）
+ * - 同一资源包两项同时命中只计一次，杜绝 1 号新开通账号双重计数
+ */
+export function calculatePackDailyGrant(packs: Array<Record<string, any>>, dateStr: string): number {
+  if (!Array.isArray(packs) || packs.length === 0 || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return 0;
+  const dayStart = new Date(`${dateStr}T00:00:00+08:00`).getTime();
+  if (!Number.isFinite(dayStart)) return 0;
+  const dayEnd = dayStart + 86400_000;
+
+  let grantsSum = 0;
+  for (const p of packs) {
+    if (!p || typeof p !== 'object') continue;
+    const ct = parsePackTimeMs(p.CreateTime);
+    const cs = parsePackTimeMs(p.CycleStartTime);
+    const createdToday = ct !== null && ct >= dayStart && ct < dayEnd;
+    const cycleStartedToday = cs !== null && cs >= dayStart && cs < dayEnd;
+    if (createdToday || cycleStartedToday) {
+      grantsSum += readPackCapacity(p);
+    }
+  }
+  return round2(grantsSum);
+}
 
 function createEmptyDailyStats(date: string = ''): DailyStats {
   return {
@@ -140,7 +209,7 @@ export class UsageTracker {
 
   private parseDailyStats(data: any): DailyStats | null {
     if (!data || typeof data !== 'object' || typeof data.date !== 'string') return null;
-    if (data.schema !== 2 && data.schema !== DAILY_STATS_SCHEMA) return null;
+    if (data.schema !== DAILY_STATS_SCHEMA) return null;
     return {
       schema: DAILY_STATS_SCHEMA,
       date: data.date,
@@ -220,7 +289,10 @@ export class UsageTracker {
       if (!item?.id || typeof item.credits !== 'number' || !isFinite(item.credits)) continue;
       valid = true;
       const prev = this.lastBalances.get(item.id);
-      if (prev === undefined || Math.abs(prev - item.credits) >= 0.01) changedIds.push(item.id);
+      const neverFetchedToday = this.dailyStats.date === today && !this.dailyStats.fetchState[item.id];
+      if (prev === undefined || Math.abs(prev - item.credits) >= 0.01 || neverFetchedToday) {
+        changedIds.push(item.id);
+      }
       this.lastBalances.set(item.id, item.credits);
     }
     if (!valid) return [];
@@ -337,8 +409,6 @@ export class UsageTracker {
       : getCodeBuddyBaseUrl(domain).replace(/\/+$/, '');
     const todayStr = todayCN();
     const dateStr = targetDate || todayStr;
-    const dayStart = new Date(`${dateStr}T00:00:00+08:00`).getTime();
-    const dayEnd = dayStart + 86400_000;
 
     let consumedSum = 0;
     const allRows: Array<Record<string, any>> = [];
@@ -373,20 +443,23 @@ export class UsageTracker {
     let grantsSum = 0;
     if (dateStr === todayStr && !enterpriseId) {
       try {
-        const res = await httpRequest<any>(`${base}/v2/billing/meter/get-user-resource`, {
-          method: 'POST',
-          headers,
-          timeout: 15000,
-          retries: 2,
-          body: { PageNumber: 1, PageSize: 100, ProductCode: 'p_tcaca', Status: [0, 3] }
-        });
-        if (res.status >= 200 && res.status < 300) {
-          const packs = res.data?.data?.Response?.Data?.Accounts || [];
-          for (const p of packs) {
-            const ct = Number(p.CreateTime || 0);
-            if (ct >= dayStart && ct < dayEnd) grantsSum += Number(p.CapacitySize || 0);
-          }
+        const allPacks: Array<Record<string, any>> = [];
+        for (let page = 1; page <= RESOURCE_MAX_PAGES; page++) {
+          const res = await httpRequest<any>(`${base}/v2/billing/meter/get-user-resource`, {
+            method: 'POST',
+            headers,
+            timeout: 15000,
+            retries: 2,
+            body: { PageNumber: page, PageSize: 100, ProductCode: 'p_tcaca', Status: [0, 3] }
+          });
+          if (res.status < 200 || res.status >= 300) break;
+          const payload = res.data?.data?.Response?.Data;
+          const packs = Array.isArray(payload?.Accounts) ? payload.Accounts : [];
+          allPacks.push(...packs);
+          const totalCount = Number(payload?.TotalCount ?? payload?.Total ?? 0);
+          if (packs.length < 100 || (totalCount > 0 && allPacks.length >= totalCount)) break;
         }
+        grantsSum = calculatePackDailyGrant(allPacks, dateStr);
       } catch {
         // 查包失败不阻断
       }
@@ -602,20 +675,34 @@ export class UsageTracker {
     return [...this.records].sort((a, b) => (b.ts - a.ts) || ((b.seq || 0) - (a.seq || 0))).slice(0, limit);
   }
 
-  public getDailySummary(activeAccountCount: number = 0, targetDate?: string): DailySummary {
+  public getDailySummary(activeScope?: number | string[], targetDate?: string): DailySummary {
     const today = targetDate || todayCN();
     const sameDay = this.dailyStats.date === today;
     const switchCount = this.records.filter(r => r.dateStr === today && r.type === 'switch').length;
-    const consumed = sameDay ? this.dailyStats.consumed : 0;
-    const grants = sameDay ? this.dailyStats.grants : 0;
     const perAccountConsumed = sameDay ? { ...this.dailyStats.perAccountConsumed } : {};
     const perAccountGrants = sameDay ? { ...this.dailyStats.perAccountGrants } : {};
 
-    const firstDayBonus = today.slice(8, 10) === '01' ? Math.max(0, activeAccountCount) * 500 : 0;
+    let totalConsumed = sameDay ? this.dailyStats.consumed : 0;
+    let totalAwarded = sameDay ? this.dailyStats.grants : 0;
+
+    if (sameDay && Array.isArray(activeScope)) {
+      const allowed = new Set(activeScope);
+      if (Object.keys(perAccountConsumed).length > 0) {
+        totalConsumed = round2(
+          Object.entries(perAccountConsumed).reduce((s, [id, v]) => s + (allowed.has(id) ? (Number(v) || 0) : 0), 0)
+        );
+      }
+      if (Object.keys(perAccountGrants).length > 0) {
+        totalAwarded = round2(
+          Object.entries(perAccountGrants).reduce((s, [id, v]) => s + (allowed.has(id) ? (Number(v) || 0) : 0), 0)
+        );
+      }
+    }
+
     return {
       date: today,
-      totalConsumed: sameDay ? round2(consumed) : 0,
-      totalAwarded: round2(grants + firstDayBonus),
+      totalConsumed: sameDay ? round2(totalConsumed) : 0,
+      totalAwarded: sameDay ? round2(totalAwarded) : 0,
       switchCount,
       perAccountConsumed,
       perAccountGrants

@@ -32,7 +32,8 @@ const GATES = [
   'scripts/test_token_ledger.mjs',
   'scripts/test_enterprise_support.mjs',
   'scripts/test_http_resilience.mjs',
-  'scripts/test_personal_quota_refresh.mjs'
+  'scripts/test_personal_quota_refresh.mjs',
+  'scripts/test_usage_daily_grants.mjs'
 ];
 
 const concArg = process.argv.find((a) => a.startsWith('--concurrency='));

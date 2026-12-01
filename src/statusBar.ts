@@ -7,7 +7,11 @@ import { isTodayCheckedIn } from './checkinService';
 import { showFailureWithActions } from './diagnostics';
 import { UsageTracker } from './usageTracker';
 import { loadCooldownEvents } from './cooldownLogWatcher';
-import { resolveAccountModelStatuses } from './modelQuotaService';
+import {
+  resolveAccountModelQuotaMeta,
+  resolveAccountModelStatuses,
+  resolveAccountTrackedFreeModels
+} from './modelQuotaService';
 import { acquireLock, getOtherLockedUids } from './accountLock';
 import { formatAccountLabel } from './importExportService';
 import { TokenLedger } from './tokenLedger';
@@ -143,7 +147,8 @@ export class StatusBarManager implements vscode.Disposable {
     let cooldownText = t('cooldown.normal');
     try {
       const cdFile = loadCooldownEvents();
-      const statuses = resolveAccountModelStatuses(cdFile, active.uid, Date.now(), active.enterpriseId);
+      const nowMs = Date.now();
+      const statuses = resolveAccountModelStatuses(cdFile, active.uid, nowMs, active.enterpriseId);
       if (statuses.length > 0) {
         cooldownText = statuses
           .map((item) => {
@@ -160,6 +165,16 @@ export class StatusBarManager implements vscode.Disposable {
             return t('status.tooltipModelCooldownItem', item.displayName, stateText);
           })
           .join('、');
+      } else {
+        const meta = resolveAccountModelQuotaMeta(cdFile, active.uid, active.enterpriseId);
+        const tracked = resolveAccountTrackedFreeModels(cdFile, active.uid, nowMs, active.enterpriseId);
+        if (meta && !meta.unsupported && meta.error && tracked.length === 0) {
+          cooldownText = t('cooldown.syncErrorDetail', meta.error);
+        } else if (tracked.length === 1) {
+          cooldownText = `${t('cooldown.freeFullOne', tracked[0].displayName)} (${t('cooldown.freeFullTag')})`;
+        } else if (tracked.length > 1) {
+          cooldownText = `${t('cooldown.freeFullMany', tracked.length)} (${tracked.map((m) => m.displayName).join(' / ')})`;
+        }
       }
     } catch {
       cooldownText = t('cooldown.readError');

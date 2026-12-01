@@ -31,11 +31,12 @@ export const ACCOUNT_QUOTA_DEDUP_MS = 10_000;
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 
 export const FALLBACK_FREE_MODEL_SEEDS: ReadonlyArray<readonly [string, string]> = [
+  ['hy4flash-free', 'Hy4 flash'],
   ['deepseek-v4.1-flash', 'Deepseek-V4.1-Flash'],
   ['deepseek-v4-flash', 'Deepseek-V4-Flash'],
-  ['hy4flash-free', 'Hy4 flash'],
   ['hy4free', 'Hy4'],
   ['hy4-preview', 'Hy4 preview'],
+  ['hy4-preview-ctrl', 'Hy4 preview'],
   ['hy3', 'Hy3'],
   ['glm-5.3', 'GLM-5.3'],
   ['glm-5.3-flash', 'GLM-5.3-Flash'],
@@ -45,7 +46,20 @@ export const FALLBACK_FREE_MODEL_SEEDS: ReadonlyArray<readonly [string, string]>
   ['step-5-preview', 'Step-5-Preview']
 ];
 
-const IGNORED_MODEL_IDS = new Set(['auto', 'default', 'codewise-completions', 'codewise-default-model-v2', 'nes-gf', 'wb-lite']);
+const IGNORED_MODEL_IDS = new Set([
+  'auto', 'default', 'codewise-completions', 'codewise-default-model-v2',
+  'codewise-rewrite', 'codewise-jump', 'nes-gf', 'wb-lite'
+]);
+
+const NON_CHAT_MODEL_TAGS = new Set(['text-to-image', 'image-to-image', 'text-to-video', 'image-to-video']);
+
+export interface TrackedFreeModel {
+  modelId: string;
+  displayName: string;
+  status: 'exhausted' | 'low' | 'normal' | 'unused';
+  remainPercent: number;
+  resetAt: number;
+}
 
 export interface ModelCatalog {
   modelIds: string[];
@@ -181,6 +195,7 @@ export function parseModelQuotaItem(raw: unknown, now: number = Date.now()): Mod
 
 /**
  * 校验并解析 /v2/chat/rate-limit/progress 响应体；结构不合法必须抛错而非假装空列表
+ * 注意：Go 后端在该批模型均无每日限额配置时会序列化 nil slice 为 {"code":0,"data":{"models":null}}，属合法空列表
  */
 export function parseModelQuotaResponse(
   requestedModelIds: string[],
@@ -191,10 +206,12 @@ export function parseModelQuotaResponse(
     throw new Error('模型免费额度接口返回体格式异常');
   }
   const obj = payload as Record<string, any>;
-  const models = obj.data && typeof obj.data === 'object' ? obj.data.models : undefined;
-  if (obj.code !== 0 || !Array.isArray(models)) {
+  const hasDataObj = Boolean(obj.data && typeof obj.data === 'object' && !Array.isArray(obj.data));
+  const rawModels = hasDataObj ? obj.data.models : undefined;
+  if (obj.code !== 0 || !hasDataObj || (rawModels !== null && !Array.isArray(rawModels))) {
     throw new Error(`模型免费额度接口返回异常: code=${String(obj.code)} msg=${String(obj.msg || obj.message || '')}`);
   }
+  const models: unknown[] = Array.isArray(rawModels) ? rawModels : [];
   const allowed = new Set(requestedModelIds.map((m) => m.toLowerCase()));
   const out: ModelQuotaSnapshot[] = [];
   for (const item of models) {
@@ -205,6 +222,46 @@ export function parseModelQuotaResponse(
     }
   }
   return out;
+}
+
+function collectPriorityFreeModelsFromConfig(
+  parsed: any,
+  modelIds: Set<string>,
+  modelNames: Record<string, string>
+): void {
+  const root = parsed?.data || parsed?.configuration || parsed;
+  if (!root || typeof root !== 'object') return;
+
+  // 1. ModelRateLimitCap.lines 中的免费轨模型（最高优先级，必定存在每日免费额度）
+  const lines = root?.productFeaturesConfig?.ModelRateLimitCap?.lines;
+  if (Array.isArray(lines)) {
+    for (const line of lines) {
+      if (!line || typeof line !== 'object') continue;
+      const freeId = typeof line.freeId === 'string' ? line.freeId.trim() : '';
+      if (!freeId || IGNORED_MODEL_IDS.has(freeId.toLowerCase())) continue;
+      modelIds.add(freeId);
+      const disp = typeof line.displayName === 'string' ? line.displayName.trim() : '';
+      if (disp && !modelNames[freeId]) modelNames[freeId] = disp;
+    }
+  }
+
+  // 2. modelPromotions 中标注 factor===0 或限免/免费活动的模型
+  const promos = root?.modelPromotions;
+  if (Array.isArray(promos)) {
+    for (const p of promos) {
+      if (!p || typeof p !== 'object' || p.enabled === false) continue;
+      const isFreePromo =
+        p?.discount?.factor === 0 ||
+        /免费|限免|free/i.test(String(p?.badge?.label || '')) ||
+        /免费额度|free\s*quota/i.test(String(p?.hover?.textZh || p?.hover?.textEn || ''));
+      if (!isFreePromo || !Array.isArray(p.modelIds)) continue;
+      for (const rawId of p.modelIds) {
+        const id = typeof rawId === 'string' ? rawId.trim() : '';
+        if (!id || id.startsWith('custom-local:') || IGNORED_MODEL_IDS.has(id.toLowerCase())) continue;
+        modelIds.add(id);
+      }
+    }
+  }
 }
 
 function collectModelsFromArray(
@@ -218,8 +275,11 @@ function collectModelsFromArray(
     const rec = item as Record<string, any>;
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     if (!id || id.startsWith('custom-local:')) continue;
-    if (rec.vendor === 'user' || rec.configurable === true) continue;
+    if (rec.vendor === 'user' || rec.configurable === true || rec.disabled === true) continue;
     if (IGNORED_MODEL_IDS.has(id.toLowerCase())) continue;
+    if (Array.isArray(rec.tags) && rec.tags.some((tg: unknown) => typeof tg === 'string' && NON_CHAT_MODEL_TAGS.has(tg.toLowerCase()))) {
+      continue;
+    }
     modelIds.add(id);
     const name = typeof rec.name === 'string' ? rec.name.trim() : '';
     if (name && !modelNames[id]) modelNames[id] = name;
@@ -265,6 +325,7 @@ export function discoverModelCatalog(options: ModelCatalogOptions = {}): ModelCa
       for (const f of files.slice(0, 3)) {
         try {
           const parsed = JSON.parse(fs.readFileSync(f.full, 'utf8'));
+          collectPriorityFreeModelsFromConfig(parsed, modelIds, modelNames);
           const models = parsed?.data?.models || parsed?.configuration?.models || parsed?.models;
           collectModelsFromArray(models, modelIds, modelNames);
           if (modelIds.size > 0) break;
@@ -427,17 +488,77 @@ export function resolveAccountModelStatuses(
 
   const result: ResolvedModelStatus[] = [];
   const coveredLower = new Set<string>();
+  const seenDisplayKey = new Set<string>();
   for (const item of sorted) {
     const lowerId = item.modelId.toLowerCase();
     if (coveredLower.has(lowerId)) continue;
     const sharesWithCovered = (item.sharedModels || []).some((m) => coveredLower.has(m.toLowerCase()));
     if (sharesWithCovered) continue;
+    const dispKey = `${item.displayName.toLowerCase()}|${item.status}|${item.remainPercent}|${Math.floor((item.resetAt || 0) / 60000)}`;
+    if (seenDisplayKey.has(dispKey)) continue;
 
     result.push(item);
+    seenDisplayKey.add(dispKey);
     coveredLower.add(lowerId);
     for (const sm of item.sharedModels || []) coveredLower.add(sm.toLowerCase());
   }
   return result;
+}
+
+/** 提取某账号由服务端标记为带每日/免费上限的模型全集（含 100% 满额，按 sharedModels 与同名去重） */
+export function resolveAccountTrackedFreeModels(
+  file: CooldownEventFile | null | undefined,
+  uid: string,
+  now: number = Date.now(),
+  enterpriseId?: string
+): TrackedFreeModel[] {
+  if (!file || !uid) return [];
+  const nameMap = file.modelNames || {};
+  const apiMap = (file.quotaByUid && file.quotaByUid[modelQuotaAccountKey(uid, enterpriseId)]) || {};
+  const entries = Object.values(apiMap).filter((s) => Boolean(s && s.modelId));
+  if (entries.length === 0) return [];
+
+  const rank = (s: ModelQuotaSnapshot): number => {
+    if (s.exhausted || s.status === 'exhausted') return 0;
+    if (s.status === 'low') return 1;
+    if (s.status === 'normal' && s.remainPercent < 100 && !(s.resetAt > 0 && s.resetAt <= now)) return 2;
+    return 3;
+  };
+  const sorted = [...entries].sort((a, b) =>
+    rank(a) - rank(b) || a.remainPercent - b.remainPercent || (nameMap[a.modelId] || a.modelId).localeCompare(nameMap[b.modelId] || b.modelId)
+  );
+
+  const out: TrackedFreeModel[] = [];
+  const coveredLower = new Set<string>();
+  const seenNames = new Set<string>();
+  for (const snap of sorted) {
+    const lowerId = snap.modelId.toLowerCase();
+    if (coveredLower.has(lowerId) || (snap.sharedModels || []).some((m) => coveredLower.has(m.toLowerCase()))) continue;
+    const expired = snap.resetAt > 0 && snap.resetAt <= now;
+    const status: TrackedFreeModel['status'] = expired ? 'unused'
+      : (snap.exhausted || snap.remainPercent <= 0) ? 'exhausted'
+      : (snap.status === 'unused' || snap.remainPercent >= 100) ? 'unused'
+      : (snap.remainPercent <= FREE_QUOTA_LOW_PERCENT ? 'low' : 'normal');
+    const remainPercent = status === 'unused' ? 100 : (status === 'exhausted' ? 0 : snap.remainPercent);
+    const displayName = nameMap[snap.modelId] || snap.modelId;
+    const nameKey = `${displayName.toLowerCase()}|${status}|${remainPercent}`;
+    if (seenNames.has(nameKey)) continue;
+    out.push({ modelId: snap.modelId, displayName, status, remainPercent, resetAt: expired ? 0 : snap.resetAt });
+    seenNames.add(nameKey);
+    coveredLower.add(lowerId);
+    for (const sm of snap.sharedModels || []) coveredLower.add(sm.toLowerCase());
+  }
+  return out;
+}
+
+/** 读取某账号的模型免费额度同步元信息（Fail-Closed 展示同步异常） */
+export function resolveAccountModelQuotaMeta(
+  file: CooldownEventFile | null | undefined,
+  uid: string,
+  enterpriseId?: string
+): ModelQuotaMeta | null {
+  if (!file || !uid || !file.quotaMetaByUid) return null;
+  return file.quotaMetaByUid[modelQuotaAccountKey(uid, enterpriseId)] || null;
 }
 
 export class ModelQuotaService extends EventEmitter {
