@@ -17,22 +17,12 @@ import { detectHostEdition } from './host';
 import { isCnAccount, extractEnterpriseInfo, isEnterpriseAccount } from './domain';
 import { PATHS } from './constants';
 import { loadCooldownEvents } from './cooldownLogWatcher';
-import {
-  ModelQuotaService,
-  resolveAccountModelQuotaMeta,
-  resolveAccountModelStatuses,
-  resolveAccountTrackedFreeModels
-} from './modelQuotaService';
+import { ModelQuotaService, resolveAccountModelQuotaMeta, resolveAccountModelStatuses, resolveAccountTrackedFreeModels } from './modelQuotaService';
 import { TokenLedger } from './tokenLedger';
 import { collectRestartWaitPids, buildRestartHelperSource, spawnIdeRestartHelper } from './restartHelper';
 import {
-  formatAccountLabel,
-  parseJwtPayload as parseJwtPayloadHelper,
-  normalizeImportedAccount as normalizeImportedAccountHelper,
-  importAccountsFromText,
-  importFromFileDialog,
-  readLocalHostAccount,
-  exportAccounts
+  formatAccountLabel, parseJwtPayload as parseJwtPayloadHelper, normalizeImportedAccount as normalizeImportedAccountHelper,
+  importAccountsFromText, importFromFileDialog, readLocalHostAccount, exportAccounts
 } from './importExportService';
 import { TaskOrchestrator } from './taskOrchestrator';
 
@@ -43,18 +33,12 @@ export interface SidebarProviderOptions {
 }
 
 const BOOL_SETTING_MAP: ReadonlyArray<readonly [string, string, boolean]> = [
-  ['autoCheckin', 'autoCheckin', true],
-  ['growthTasksAutoAfterCheckin', 'growthTasks.autoAfterCheckin', true],
-  ['startupMakeup', 'autoCheckin.startupMakeup', true],
-  ['autoUseMakeupCard', 'growthTasks.autoUseMakeupCard', true],
-  ['autoSwitchEnabled', 'autoSwitch.enabled', true],
-  ['autoSwitchOn429', 'autoSwitch.on429', true],
-  ['autoSwitchNotify', 'autoSwitch.notifyOnSwitch', true],
-  ['privacyModeDefault', 'privacyModeDefault', false],
-  ['updateAutoCheck', 'update.autoCheck', true],
-  ['updateAutoInstall', 'update.autoInstall', true]
+  ['autoCheckin', 'autoCheckin', true], ['growthTasksAutoAfterCheckin', 'growthTasks.autoAfterCheckin', true],
+  ['startupMakeup', 'autoCheckin.startupMakeup', true], ['autoUseMakeupCard', 'growthTasks.autoUseMakeupCard', true],
+  ['autoSwitchEnabled', 'autoSwitch.enabled', true], ['autoSwitchOn429', 'autoSwitch.on429', true],
+  ['autoSwitchNotify', 'autoSwitch.notifyOnSwitch', true], ['privacyModeDefault', 'privacyModeDefault', false],
+  ['updateAutoCheck', 'update.autoCheck', true], ['updateAutoInstall', 'update.autoInstall', true]
 ];
-
 const NUM_SETTING_MAP: ReadonlyArray<readonly [string, string, number, number, number]> = [
   ['randomJitterMinutes', 'autoCheckin.randomJitterMinutes', 30, 0, 120],
   ['perAccountDelaySeconds', 'autoCheckin.perAccountDelaySeconds', 15, 0, 60],
@@ -62,7 +46,6 @@ const NUM_SETTING_MAP: ReadonlyArray<readonly [string, string, number, number, n
   ['quotaThresholdPercent', 'autoSwitch.quotaThresholdPercent', 10, 0, 90],
   ['cooldownMinutes', 'autoSwitch.cooldownMinutes', 5, 1, 60]
 ];
-
 const STR_SETTING_MAP: ReadonlyArray<readonly [string, string, string]> = [
   ['dailyTime', 'autoCheckin.dailyTime', '00:10'],
   ['autoSwitchStrategy', 'autoSwitch.strategy', 'highest_quota'],
@@ -73,58 +56,39 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   public static readonly viewType = 'buddy-relay.sidebarView';
 
   private _view?: vscode.WebviewView;
-  private _extensionUri: vscode.Uri;
-  private store: AccountStore;
-  private switcher: SeamlessSwitcher;
-  private checkinService: CheckinService;
-  private importer: CockpitImporter;
-  private oauthService: OAuthService;
-  private growthTasks: GrowthTaskService;
-  private usageTracker?: UsageTracker;
+  private growthTasks = new GrowthTaskService();
+  private taskOrchestrator: TaskOrchestrator;
   private tokenLedger?: TokenLedger;
   private modelQuotaService?: ModelQuotaService;
-  private options?: SidebarProviderOptions;
-  private taskOrchestrator: TaskOrchestrator;
-  private isOperating: boolean = false;
-  private currentOperationMessage: string = '';
-  private _isElevating: boolean = false;
-  private _relayDir: string = PATHS.RELAY_DIR;
+  private isOperating = false;
+  private pendingOAuthSession: { authUrl: string; state: string; controller: AbortController } | null = null;
+  private currentOperationMessage = '';
+  private _isElevating = false;
+  private _relayDir = PATHS.RELAY_DIR;
   private postStateTimer: NodeJS.Timeout | null = null;
+  private htmlTemplateCache: { path: string; mtimeMs: number; raw: string } | null = null;
   private readonly _onStoreChange = () => { this.schedulePostState(); };
 
   constructor(
-    extensionUri: vscode.Uri,
-    store: AccountStore,
-    switcher: SeamlessSwitcher,
-    checkinService: CheckinService,
-    importer: CockpitImporter,
-    oauthService: OAuthService,
-    usageTracker?: UsageTracker,
-    options?: SidebarProviderOptions
+    private _extensionUri: vscode.Uri,
+    private store: AccountStore,
+    private switcher: SeamlessSwitcher,
+    private checkinService: CheckinService,
+    private importer: CockpitImporter,
+    private oauthService: OAuthService,
+    private usageTracker?: UsageTracker,
+    private options?: SidebarProviderOptions
   ) {
-    this._extensionUri = extensionUri;
-    this.store = store;
-    this.switcher = switcher;
-    this.checkinService = checkinService;
-    this.importer = importer;
-    this.oauthService = oauthService;
-    this.usageTracker = usageTracker;
     this.tokenLedger = options?.tokenLedger;
     this.modelQuotaService = options?.modelQuotaService;
-    this.options = options;
-    this.growthTasks = new GrowthTaskService();
     this.taskOrchestrator = new TaskOrchestrator({
-      store: this.store,
-      checkinService: this.checkinService,
-      growthTasks: this.growthTasks,
+      store: this.store, checkinService: this.checkinService, growthTasks: this.growthTasks,
       postMessage: (msg) => this._view?.webview.postMessage(msg),
       setOperating: (active, msg = '') => this.setOperating(active, msg),
       sendNotify: (level, message, detail) => this.sendNotify(level, message, detail),
       postStateToWebview: () => this.postStateToWebview()
     });
-    if (typeof (this.store as any)?.on === 'function') {
-      this.store.on('change', this._onStoreChange);
-    }
+    if (typeof (this.store as any)?.on === 'function') this.store.on('change', this._onStoreChange);
   }
 
   public dispose(): void {
@@ -170,6 +134,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       case 'checkinAccount': await this.handleCheckinAccount(id); break;
       case 'deleteAccount': await this.handleDeleteAccount(id, message.confirmed === true); break;
       case 'addAccountOAuth': await this.handleAddAccountOAuth(); break;
+      case 'oauthBegin': await this.handleAddAccountOAuthBegin(); break;
+      case 'oauthOpenBrowser': this.handleAddAccountOAuthOpen(); break;
+      case 'oauthCancel': this.handleAddAccountOAuthCancel(); break;
       case 'importCockpit': await this.handleImportCockpit(); break;
       case 'batchCheckin': await this.handleBatchCheckin(); break;
       case 'refreshStatus': await this.handleRefreshStatus(); break;
@@ -191,31 +158,16 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       case 'checkUpdate': await checkForUpdates(false); break;
       case 'exportAccounts': await this.handleExportAccounts(message.mode); break;
       case 'reauthAccount': await this.handleReauthAccount(id); break;
-      case 'updateAccountMeta': {
-        const displayName = typeof message.displayName === 'string' ? message.displayName : undefined;
+      case 'updateAccountMeta':
         await this.handleUpdateAccountMeta(
-          id,
-          displayName,
+          id, typeof message.displayName === 'string' ? message.displayName : undefined,
           typeof message.notes === 'string' ? message.notes : '',
           Array.isArray(message.tags) ? message.tags.map(String) : []
         );
         break;
-      }
-      case 'updateNotes':
-        await this.store.updateNotes?.(id, String(message.notes || ''));
-        this.sendNotify('success', t('msg.notesSaved'));
-        this.postStateToWebview();
-        break;
-      case 'updateTags':
-        await this.store.updateTags?.(id, Array.isArray(message.tags) ? message.tags : []);
-        this.sendNotify('success', t('msg.tagsSaved'));
-        this.postStateToWebview();
-        break;
-      case 'clearUsage':
-        this.usageTracker?.clearRecords();
-        this.sendNotify('success', t('msg.usageCleared'));
-        this.postStateToWebview();
-        break;
+      case 'updateNotes': await this.store.updateNotes?.(id, String(message.notes || '')); this.sendNotify('success', t('msg.notesSaved')); this.postStateToWebview(); break;
+      case 'updateTags': await this.store.updateTags?.(id, Array.isArray(message.tags) ? message.tags : []); this.sendNotify('success', t('msg.tagsSaved')); this.postStateToWebview(); break;
+      case 'clearUsage': this.usageTracker?.clearRecords(); this.sendNotify('success', t('msg.usageCleared')); this.postStateToWebview(); break;
       case 'copyText': await copyDiagnostic(String(message.text || '')); break;
       case 'reportIssue': await openIssueReport(String(message.text || '')); break;
     }
@@ -232,21 +184,26 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
   public postStateToWebview(): void {
     if (!this._view) return;
-
     const accounts = this.store.getAll?.() ?? [];
     const active = this.store.getActive?.();
-    const checkedTodayCount = accounts.filter((a) => isTodayCheckedIn(a)).length;
-    const totalCredits = accounts.reduce((sum, acc) => sum + (acc.totalCredits || 0), 0);
     const activeUid = active?.uid || '';
-    let lockedUids: string[] = [];
-    try {
-      lockedUids = Array.from(getOtherLockedUids()).filter((u) => u !== activeUid);
-    } catch {
-      lockedUids = [];
+
+    let checkedTodayCount = 0, totalCredits = 0, activeCount = 0, idleCount = 0, rateLimitedCount = 0, disabledCount = 0;
+    const enabledIds: string[] = [];
+    for (const a of accounts) {
+      if (isTodayCheckedIn(a)) checkedTodayCount++;
+      totalCredits += a.totalCredits || 0;
+      if (a.status === 'active') activeCount++;
+      else if (a.status === 'idle') idleCount++;
+      else if (a.status === 'rate_limited') rateLimitedCount++;
+      else if (a.status === 'disabled') disabledCount++;
+      if (a.status !== 'disabled') enabledIds.push(a.id);
     }
 
+    let lockedUids: string[] = [];
+    try { lockedUids = Array.from(getOtherLockedUids()).filter((u) => u !== activeUid); } catch { lockedUids = []; }
+
     this.refreshUsageStats(false);
-    const enabledIds = accounts.filter((a) => a.status !== 'disabled').map((a) => a.id);
     const usageSummary = this.usageTracker?.getDailySummary(enabledIds);
     const tokenLedgerSummary = this.tokenLedger?.getCachedSummary() ?? null;
     if (this.tokenLedger && !tokenLedgerSummary) {
@@ -258,70 +215,46 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     try { cooldownEvents = loadCooldownEvents(); }
     catch (err: any) { cooldownEventsError = String(err?.message || err); }
 
-    const loadHealthy = typeof (this.store as any).isLoadHealthy === 'function'
-      ? Boolean((this.store as any).isLoadHealthy())
-      : true;
-
+    const loadHealthy = typeof (this.store as any).isLoadHealthy === 'function' ? Boolean((this.store as any).isLoadHealthy()) : true;
     const nowMs = Date.now();
+
     this._view.webview.postMessage({
       command: 'updateState',
       data: {
         accounts: accounts.map((acc) => {
           const actRemain = typeof acc.totalCredits === 'number' ? acc.totalCredits : 0;
-          const basePkg: QuotaPackageItem = acc.basePackage || { title: t('pkg.base'), count: 1, remain: 0, total: 500, percent: 0 };
-          const actPkg: QuotaPackageItem = acc.activityPackage || {
+          const basePackage: QuotaPackageItem = acc.basePackage || { title: t('pkg.base'), count: 1, remain: 0, total: 500, percent: 0 };
+          const activityPackage: QuotaPackageItem = acc.activityPackage || {
             title: t('pkg.activity'), count: 30, remain: actRemain, total: 3000,
             percent: actRemain > 0 ? Math.min(100, Math.round((actRemain / 3000) * 100)) : 0
           };
+          const meta = cooldownEvents ? resolveAccountModelQuotaMeta(cooldownEvents, acc.uid, acc.enterpriseId) : null;
           return {
             id: acc.id, uid: acc.uid, email: acc.email, nickname: acc.nickname || acc.email,
-            displayName: acc.displayName || '',
-            paymentType: acc.paymentType || 'free', status: acc.status,
-            enterpriseId: acc.enterpriseId || '',
-            enterpriseName: acc.enterpriseName || '',
-            accountType: acc.accountType || '',
-            quotaUnlimited: Boolean(acc.quotaUnlimited),
-            quotaResetAt: acc.quotaResetAt || 0,
-            isActive: active ? active.id === acc.id : false,
-            totalCredits: acc.totalCredits ?? 0,
+            displayName: acc.displayName || '', paymentType: acc.paymentType || 'free', status: acc.status,
+            enterpriseId: acc.enterpriseId || '', enterpriseName: acc.enterpriseName || '', accountType: acc.accountType || '',
+            quotaUnlimited: Boolean(acc.quotaUnlimited), quotaResetAt: acc.quotaResetAt || 0,
+            isActive: active ? active.id === acc.id : false, totalCredits: acc.totalCredits ?? 0,
             todayConsumed: usageSummary?.perAccountConsumed[acc.id] ?? 0,
             todayGrants: usageSummary?.perAccountGrants[acc.id] ?? 0,
             tokenStats: tokenLedgerSummary?.perAccount[acc.uid] || null,
             modelStatuses: cooldownEvents ? resolveAccountModelStatuses(cooldownEvents, acc.uid, nowMs, acc.enterpriseId) : [],
             trackedFreeModels: cooldownEvents ? resolveAccountTrackedFreeModels(cooldownEvents, acc.uid, nowMs, acc.enterpriseId) : [],
-            modelQuotaError: (() => {
-              if (!cooldownEvents) return '';
-              const meta = resolveAccountModelQuotaMeta(cooldownEvents, acc.uid, acc.enterpriseId);
-              return meta && !meta.unsupported && meta.error ? String(meta.error) : '';
-            })(),
-            basePackage: basePkg, activityPackage: actPkg,
-            checkinStreak: acc.checkinStreak ?? 0, todayCheckedIn: isTodayCheckedIn(acc),
-            rateLimitUntil: acc.rateLimitUntil, lastUsed: acc.lastUsed,
-            notes: acc.notes || '', tags: Array.isArray(acc.tags) ? acc.tags : []
+            modelQuotaError: meta && !meta.unsupported && meta.error ? String(meta.error) : '',
+            basePackage, activityPackage, checkinStreak: acc.checkinStreak ?? 0, todayCheckedIn: isTodayCheckedIn(acc),
+            rateLimitUntil: acc.rateLimitUntil, lastUsed: acc.lastUsed, notes: acc.notes || '', tags: Array.isArray(acc.tags) ? acc.tags : []
           };
         }),
         activeId: active?.id || null,
-        stats: {
-          total: accounts.length,
-          activeCount: accounts.filter((a) => a.status === 'active').length,
-          idleCount: accounts.filter((a) => a.status === 'idle').length,
-          rateLimitedCount: accounts.filter((a) => a.status === 'rate_limited').length,
-          disabledCount: accounts.filter((a) => a.status === 'disabled').length,
-          checkedTodayCount, totalCredits
-        },
+        stats: { total: accounts.length, activeCount, idleCount, rateLimitedCount, disabledCount, checkedTodayCount, totalCredits },
         settings: this.readSettingsSnapshot(),
-        isOperating: this.isOperating,
-        operationMessage: this.currentOperationMessage,
-        privacyMode: this.store.getPrivacyMode?.() ?? false,
-        lockedUids, loadHealthy,
-        version: getCurrentVersion(),
-        hostEdition: detectHostEdition(),
-        allTags: this.store.getAllTags?.() ?? [],
-        usageSummary,
+        isOperating: this.isOperating, operationMessage: this.currentOperationMessage,
+        privacyMode: this.store.getPrivacyMode?.() ?? false, lockedUids, loadHealthy,
+        version: getCurrentVersion(), hostEdition: detectHostEdition(),
+        allTags: this.store.getAllTags?.() ?? [], usageSummary,
         recentRecords: this.usageTracker?.getRecentOfficialRequests(60) || [],
         modelStats: this.usageTracker?.getModelStatsSnapshot() || null,
-        tokenLedger: tokenLedgerSummary,
-        cooldownEvents, cooldownEventsError
+        tokenLedger: tokenLedgerSummary, cooldownEvents, cooldownEventsError
       }
     });
   }
@@ -329,7 +262,6 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   public async handleSwitchAccount(accountId: string): Promise<void> {
     const target = this.store.get(accountId);
     if (!target) { this.sendNotify('error', t('err.targetMissing')); return; }
-
     const label = this.displayLabel(target);
     this.setOperating(true, t('msg.switchingTo', label));
     try {
@@ -337,15 +269,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       if (res.needsElevation && res.elevationPlan) { await this.promptElevationAndApply(res.elevationPlan, target); return; }
       if (res.needsFullRestart) { await this.promptFullRestart(); return; }
       if (res.success) {
-        if (target.uid) {
-          try { acquireLock(target.uid); } catch {}
-          this.options?.onActiveSwitched?.(target.uid);
-        }
-        if (this.modelQuotaService) {
-          void this.modelQuotaService.syncAccount(target, this.store).then((r) => {
-            if (r.ok) this.schedulePostState(50);
-          }).catch(() => {});
-        }
+        if (target.uid) { try { acquireLock(target.uid); } catch {} this.options?.onActiveSwitched?.(target.uid); }
+        if (this.modelQuotaService) void this.modelQuotaService.syncAccount(target, this.store).then((r) => { if (r.ok) this.schedulePostState(50); }).catch(() => {});
         this.sendNotify('success', t('msg.switched', label));
       } else {
         const doc = this.switcher.runDoctor();
@@ -353,11 +278,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         if (doc.status === 'needs_full_restart' || doc.status === 'repaired_needs_full_restart') { await this.promptFullRestart(); return; }
         this.notifySwitchFailure(t('err.switchAbnormal', res.message), res.detail);
       }
-    } catch (err: any) {
-      this.notifySwitchFailure(t('err.switchFailed', err?.message || String(err)));
-    } finally {
-      this.setOperating(false);
-    }
+    } catch (err: any) { this.notifySwitchFailure(t('err.switchFailed', err?.message || String(err))); }
+    finally { this.setOperating(false); }
   }
 
   public async promptElevationAndApply(plan: ElevationPlan, pendingAccount?: CodeBuddyAccount): Promise<boolean> {
@@ -365,42 +287,37 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     this._isElevating = true;
     try {
       const grantLabel = t('sw.elevateBtn');
-      const choice = await vscode.window.showWarningMessage(t('sw.elevatePrompt'), grantLabel, t('ui.restartLater'));
-      if (choice !== grantLabel) return false;
-
+      if ((await vscode.window.showWarningMessage(t('sw.elevatePrompt'), grantLabel, t('ui.restartLater'))) !== grantLabel) return false;
       const res = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: t('sw.elevatingProgress'), cancellable: false },
-        async () => this.switcher.completeSwitchAfterElevation(plan, pendingAccount, this.store)
+        () => this.switcher.completeSwitchAfterElevation(plan, pendingAccount, this.store)
       );
       if (res.cancelled) {
         this.sendNotify('warn', t('sw.elevateCancelled'));
-        if (!this._view || !this._view.visible) void vscode.window.showInformationMessage(t('sw.elevateCancelled'));
+        if (!this._view?.visible) void vscode.window.showInformationMessage(t('sw.elevateCancelled'));
         return false;
       }
       if (!res.success) { this.notifySwitchFailure(res.message, res.detail); return false; }
       await this.promptFullRestart();
       return true;
-    } finally {
-      this._isElevating = false;
-    }
+    } finally { this._isElevating = false; }
   }
 
   public async handleRunDoctor(): Promise<void> {
     const doc = this.switcher.runDoctor();
-    if (doc.status === 'healthy') { this.sendNotify('success', doc.message); return; }
-    if (doc.status === 'needs_elevation' && doc.elevationPlan) { await this.promptElevationAndApply(doc.elevationPlan); return; }
-    if (doc.status === 'needs_full_restart' || doc.status === 'repaired_needs_full_restart') { await this.promptFullRestart(); return; }
-    this.sendNotify('error', doc.message);
+    if (doc.status === 'healthy') this.sendNotify('success', doc.message);
+    else if (doc.status === 'needs_elevation' && doc.elevationPlan) await this.promptElevationAndApply(doc.elevationPlan);
+    else if (doc.status === 'needs_full_restart' || doc.status === 'repaired_needs_full_restart') await this.promptFullRestart();
+    else this.sendNotify('error', doc.message);
   }
 
   public async promptNativeRestart(message: string = t('sw.restartHint')): Promise<void> {
     const nowLabel = t('ui.restartNow');
-    const choice = await vscode.window.showInformationMessage(message, nowLabel, t('ui.restartLater'));
-    if (choice === nowLabel) await this.handleRestartApp();
+    if ((await vscode.window.showInformationMessage(message, nowLabel, t('ui.restartLater'))) === nowLabel) await this.handleRestartApp();
   }
 
   public async promptFullRestart(): Promise<void> {
-    if (!this._view || !this._view.visible) { await this.promptNativeRestart(t('sw.restartHint')); return; }
+    if (!this._view?.visible) { await this.promptNativeRestart(t('sw.restartHint')); return; }
     this._view.webview.postMessage({ command: 'showRestartModal' });
   }
 
@@ -409,9 +326,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     await vscode.commands.executeCommand('workbench.action.quit');
   }
 
+  private spawnRestartHelper(): void {
+    try { spawnIdeRestartHelper(this._relayDir || PATHS.RELAY_DIR); } catch {}
+  }
+
   public static collectRestartWaitPids(ppid: number = process.ppid, env: NodeJS.ProcessEnv = process.env): number[] { return collectRestartWaitPids(env, process.pid, ppid); }
   public static buildRestartHelperSource(logPath?: string): string { return (buildRestartHelperSource as any)(logPath); }
-  private spawnRestartHelper(): void { try { spawnIdeRestartHelper(this._relayDir || PATHS.RELAY_DIR); } catch {} }
 
   public async handleCheckinAccount(accountId: string): Promise<void> {
     const target = this.store.get(accountId);
@@ -419,8 +339,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     const label = this.displayLabel(target);
     await this.withOperating(t('msg.checkingInFor', label), 'err.checkinError', async () => {
       const res = await this.checkinService.checkinAccount(target, this.store);
-      this.sendNotify(res.success ? 'success' : 'error',
-        res.success ? `[${label}] ${res.message}` : `[${label}] ${t('err.checkinFailed', res.error || res.message)}`);
+      this.sendNotify(res.success ? 'success' : 'error', res.success ? `[${label}] ${res.message}` : `[${label}] ${t('err.checkinFailed', res.error || res.message)}`);
     });
   }
 
@@ -439,24 +358,79 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       if (res.success) {
         this.sendNotify('success', t('msg.cockpitImported', res.decryptedCount));
         this.checkinService.batchSyncStatus(this.store.getAll(), this.store).catch(() => {});
-      } else {
-        this.sendNotify('error', t('msg.cockpitPartial', res.decryptedCount, res.totalFound));
-      }
+      } else this.sendNotify('error', t('msg.cockpitPartial', res.decryptedCount, res.totalFound));
     });
   }
 
   public async handleAddAccountOAuth(): Promise<void> {
+    if (this.isOperating) return;
     await this.withOperating(t('msg.requestingOAuth'), 'err.oauthFailed', async () => {
       const account = await this.oauthService.loginAndSave(this.store, {
         domain: detectHostEdition(),
-        onAuthUrl: (url) => {
-          vscode.env.openExternal(vscode.Uri.parse(url));
-          this.setOperating(true, t('msg.oauthPageOpened'));
-        }
+        onAuthUrl: (url) => { vscode.env.openExternal(vscode.Uri.parse(url)); this.setOperating(true, t('msg.oauthPageOpened')); }
       });
       this.sendNotify('success', t('msg.oauthSuccess', this.displayLabel(account)));
+      this._view?.webview.postMessage({ command: 'closeAddAccountModal' });
       this.checkinService.syncAccountStatus(account, this.store).catch(() => {});
     });
+  }
+
+  public async handleAddAccountOAuthBegin(): Promise<void> {
+    const existing = this.pendingOAuthSession;
+    if (existing?.authUrl) {
+      this._view?.webview.postMessage({ command: 'oauthSession', data: { authUrl: existing.authUrl, timeoutSec: 120, intervalSec: 1.5 } });
+      return;
+    }
+    if (this.isOperating) {
+      this._view?.webview.postMessage({ command: 'oauthSessionFailed' });
+      return;
+    }
+    this.cancelPendingOAuthSession();
+    const controller = new AbortController();
+    const session = { authUrl: '', state: '', controller };
+    this.pendingOAuthSession = session;
+    this.setOperating(true, t('msg.requestingOAuth'));
+    try {
+      const account = await this.oauthService.loginAndSave(this.store, {
+        domain: detectHostEdition(),
+        abortSignal: controller.signal,
+        onAuthUrl: (url, state) => {
+          if (this.pendingOAuthSession !== session) return;
+          session.authUrl = url; session.state = state;
+          this._view?.webview.postMessage({ command: 'oauthSession', data: { authUrl: url, timeoutSec: 120, intervalSec: 1.5 } });
+          this.setOperating(true, t('msg.oauthLinkReady'));
+        }
+      });
+      if (this.pendingOAuthSession !== session) return;
+      this.pendingOAuthSession = null;
+      this.sendNotify('success', t('msg.oauthSuccess', this.displayLabel(account)));
+      this._view?.webview.postMessage({ command: 'closeAddAccountModal' });
+      this.checkinService.syncAccountStatus(account, this.store).catch(() => {});
+    } catch (err: any) {
+      if (this.pendingOAuthSession === session) this.pendingOAuthSession = null;
+      if (!controller.signal.aborted) {
+        this.sendNotify('error', t('err.oauthFailed', err?.message || String(err)));
+        this._view?.webview.postMessage({ command: 'oauthSessionFailed' });
+      }
+    } finally {
+      this.setOperating(false);
+    }
+  }
+
+  public handleAddAccountOAuthOpen(): void {
+    const url = this.pendingOAuthSession?.authUrl;
+    if (!url) return;
+    vscode.env.openExternal(vscode.Uri.parse(url));
+  }
+
+  public handleAddAccountOAuthCancel(): void {
+    this.cancelPendingOAuthSession();
+  }
+
+  private cancelPendingOAuthSession(): void {
+    const session = this.pendingOAuthSession;
+    this.pendingOAuthSession = null;
+    if (session) { try { session.controller.abort(); } catch { /* ignore */ } }
   }
 
   public async handleDeleteAccount(accountId: string, confirmed: boolean = false): Promise<void> {
@@ -464,9 +438,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     if (!target) return;
     const label = this.displayLabel(target);
     if (!confirmed) {
-      const confirmBtn = t('ui.confirmRemoveBtn');
-      const choice = await vscode.window.showWarningMessage(t('ui.confirmRemove', label), { modal: true }, confirmBtn);
-      if (choice !== confirmBtn) return;
+      const btn = t('ui.confirmRemoveBtn');
+      if ((await vscode.window.showWarningMessage(t('ui.confirmRemove', label), { modal: true }, btn)) !== btn) return;
     }
     await this.store.delete(accountId);
     this.sendNotify('success', t('msg.accountRemoved', label));
@@ -476,19 +449,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     if (!this.usageTracker) return;
     const usageItems = (this.store.getAll?.() ?? [])
       .filter((a) => (isCnAccount(a.domain) || isEnterpriseAccount(a)) && (typeof a.totalCredits === 'number' || Boolean(a.quotaUnlimited)))
-      .map((a) => ({
-        id: a.id,
-        credits: typeof a.totalCredits === 'number' ? a.totalCredits : 0,
-        token: a.accessToken || '',
-        uid: a.uid || '',
-        enterpriseId: extractEnterpriseInfo(a).enterpriseId || undefined,
-        domain: a.domain
-      }));
+      .map((a) => ({ id: a.id, credits: typeof a.totalCredits === 'number' ? a.totalCredits : 0, token: a.accessToken || '', uid: a.uid || '', enterpriseId: extractEnterpriseInfo(a).enterpriseId || undefined, domain: a.domain }));
     const changedIds = new Set(this.usageTracker.detectChangedAccounts(usageItems) || []);
     const eligible = usageItems.filter((i) => i.token && i.uid);
     const targets = force ? eligible : eligible.filter((i) => changedIds.has(i.id));
     if (!targets.length) return;
-
     void this.usageTracker.refreshOfficialStats(targets, { force }).then((changed) => { if (changed) this.postStateToWebview(); }).catch(() => {});
     void this.usageTracker.refreshModelStats(eligible, { force }).then((changed) => { if (changed) this.postStateToWebview(); }).catch(() => {});
   }
@@ -497,69 +462,50 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     if (!this.usageTracker) return;
     const eligible = (this.store.getAll?.() ?? [])
       .filter((a) => (isCnAccount(a.domain) || isEnterpriseAccount(a)) && a.accessToken && a.uid)
-      .map((a) => ({
-        id: a.id,
-        token: a.accessToken || '',
-        uid: a.uid || '',
-        enterpriseId: extractEnterpriseInfo(a).enterpriseId || undefined,
-        domain: a.domain
-      }));
+      .map((a) => ({ id: a.id, token: a.accessToken || '', uid: a.uid || '', enterpriseId: extractEnterpriseInfo(a).enterpriseId || undefined, domain: a.domain }));
     if (!eligible.length) return;
-    try {
-      const changed = await this.usageTracker.refreshModelStats(eligible, { days, force });
-      if (changed) this.postStateToWebview();
-    } catch (err: any) {
-      console.warn('[SidebarProvider] 模型统计拉取失败:', err?.message || err);
-    }
+    try { if (await this.usageTracker.refreshModelStats(eligible, { days, force })) this.postStateToWebview(); }
+    catch (err: any) { console.warn('[SidebarProvider] 模型统计拉取失败:', err?.message || err); }
   }
 
   public async handleRefreshAccount(accountId: string): Promise<void> {
     const target = this.store.get(accountId);
     if (!target) { this.sendNotify('error', t('err.targetMissing')); return; }
     try {
-      await this.checkinService.syncAccountStatus(target, this.store);
+      await Promise.all([
+        this.checkinService.syncAccountStatus(target, this.store),
+        this.modelQuotaService ? this.modelQuotaService.syncAccount(target, this.store, { force: true }).catch(() => {}) : Promise.resolve()
+      ]);
       const latest = this.store.get(accountId) || target;
-      if (this.modelQuotaService) {
-        await this.modelQuotaService.syncAccount(latest, this.store, { force: true }).catch(() => {});
-      }
       this.refreshUsageStats(false);
       this.postStateToWebview();
       this.sendNotify('success', t('msg.refreshOneDone', this.displayLabel(latest)));
-    } catch (err: any) {
-      this.sendNotify('error', t('err.refreshFailed', err?.message || String(err)));
-    }
+    } catch (err: any) { this.sendNotify('error', t('err.refreshFailed', err?.message || String(err))); }
   }
 
   private async handleRefreshTokenLedger(): Promise<void> {
     if (!this.tokenLedger) return;
-    try {
-      await this.tokenLedger.getSummary(true);
-      this.postStateToWebview();
-    } catch (err: any) {
-      console.warn('[SidebarProvider] Token 账本刷新失败:', err?.message || err);
-    }
+    try { await this.tokenLedger.getSummary(true); this.postStateToWebview(); }
+    catch (err: any) { console.warn('[SidebarProvider] Token 账本刷新失败:', err?.message || err); }
   }
 
   public async handleRefreshStatus(): Promise<void> {
     await this.withOperating(t('msg.refreshing'), 'err.refreshFailed', async () => {
+      const accounts = this.store.getAll();
       let report: { total: number; synced: number; failed: number; errors: string[] } | null = null;
-      if (typeof this.checkinService.batchSyncStatusDetailed === 'function') {
-        report = await this.checkinService.batchSyncStatusDetailed(this.store.getAll(), this.store);
-      } else {
-        await this.checkinService.batchSyncStatus(this.store.getAll(), this.store);
-      }
-      if (this.modelQuotaService) {
-        await this.modelQuotaService.syncAccounts(this.store.getAll(), this.store, { force: true }).catch(() => {});
-      }
+      await Promise.all([
+        (async () => {
+          if (typeof this.checkinService.batchSyncStatusDetailed === 'function') report = await this.checkinService.batchSyncStatusDetailed(accounts, this.store);
+          else await this.checkinService.batchSyncStatus(accounts, this.store);
+        })(),
+        this.modelQuotaService ? this.modelQuotaService.syncAccounts(accounts, this.store, { force: true }).catch(() => {}) : Promise.resolve()
+      ]);
       this.refreshUsageStats(true);
       void this.tokenLedger?.getSummary(true).then(() => this.schedulePostState(50)).catch(() => {});
-      if (!report || report.failed === 0) {
-        this.sendNotify('success', t('msg.refreshDone'));
-      } else if (report.synced > 0) {
-        this.sendNotify('warn', t('msg.refreshPartial', report.synced, report.failed), report.errors.slice(0, 5).join('\n'));
-      } else {
-        this.sendNotify('error', t('err.refreshFailed', report.errors[0] || t('err.unknownError')), report.errors.slice(0, 5).join('\n'));
-      }
+      const rep = report as { total: number; synced: number; failed: number; errors: string[] } | null;
+      if (!rep || rep.failed === 0) this.sendNotify('success', t('msg.refreshDone'));
+      else if (rep.synced > 0) this.sendNotify('warn', t('msg.refreshPartial', rep.synced, rep.failed), rep.errors.slice(0, 5).join('\n'));
+      else this.sendNotify('error', t('err.refreshFailed', rep.errors[0] || t('err.unknownError')), rep.errors.slice(0, 5).join('\n'));
     });
   }
 
@@ -567,16 +513,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   private async syncBalancesAfterTasks(targets: CodeBuddyAccount[]): Promise<void> { await this.taskOrchestrator.syncBalancesAfterTasks(targets); }
 
   private setOperating(isOperating: boolean, message: string = ''): void {
-    this.isOperating = isOperating;
-    this.currentOperationMessage = message;
-    this.postStateToWebview();
+    this.isOperating = isOperating; this.currentOperationMessage = message; this.postStateToWebview();
   }
-
   public sendNotify(level: 'success' | 'error' | 'warn', message: string, detail?: string): void {
-    if (!this._view) return;
-    this._view.webview.postMessage({ command: 'notify', level, message, detail: detail || '' });
+    this._view?.webview.postMessage({ command: 'notify', level, message, detail: detail || '' });
   }
-
   public notifySwitchFailure(message: string, detail?: string): void {
     if (!this._view) { void showFailureWithActions(message, detail); return; }
     this.sendNotify('error', message, buildDiagnostic(message, detail));
@@ -584,14 +525,12 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
   private parseJwtPayload(token: string): Record<string, any> | null { return parseJwtPayloadHelper(token); }
   public normalizeImportedAccount(raw: any): CodeBuddyAccount | null { return normalizeImportedAccountHelper(raw); }
-
   private getImportExportCallbacks() {
     return {
       setOperating: (active: boolean, msg = '') => this.setOperating(active, msg),
       sendNotify: (level: 'success' | 'error' | 'warn', message: string, detail?: string) => this.sendNotify(level, message, detail)
     };
   }
-
   public async handleImportLocal(): Promise<void> { await readLocalHostAccount(this.importer, this.store, this.checkinService, this.getImportExportCallbacks()); }
   public async handleImportAccountsFile(): Promise<void> { await importFromFileDialog(this.store, this.checkinService, this.getImportExportCallbacks()); }
   public async handleImportJson(text: string): Promise<void> { await importAccountsFromText(text, this.store, this.checkinService, this.getImportExportCallbacks()); }
@@ -609,30 +548,22 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
   public async handleSaveSettings(settings: Record<string, any>): Promise<void> {
     if (!settings || typeof settings !== 'object') return;
-    const parseIntClamped = (raw: unknown, fallback: number, min: number, max: number): number => {
+    const clampInt = (raw: unknown, def: number, min: number, max: number): number => {
       const n = Number(raw);
-      if (raw === '' || raw === null || raw === undefined || !Number.isFinite(n)) return fallback;
-      return Math.max(min, Math.min(max, Math.round(n)));
+      return raw === '' || raw === null || raw === undefined || !Number.isFinite(n) ? def : Math.max(min, Math.min(max, Math.round(n)));
     };
     const cfg = vscode.workspace.getConfiguration('buddyRelay');
     try {
-      for (const [k, cfgKey] of BOOL_SETTING_MAP) {
-        if (k in settings) await cfg.update(cfgKey, Boolean(settings[k]), vscode.ConfigurationTarget.Global);
-      }
-      for (const [k, cfgKey, def, min, max] of NUM_SETTING_MAP) {
-        if (k in settings) await cfg.update(cfgKey, parseIntClamped(settings[k], def, min, max), vscode.ConfigurationTarget.Global);
-      }
-      for (const [k, cfgKey, def] of STR_SETTING_MAP) {
-        if (k in settings) await cfg.update(cfgKey, String(settings[k] || def), vscode.ConfigurationTarget.Global);
-      }
+      for (const [k, cfgKey] of BOOL_SETTING_MAP) if (k in settings) await cfg.update(cfgKey, Boolean(settings[k]), vscode.ConfigurationTarget.Global);
+      for (const [k, cfgKey, def, min, max] of NUM_SETTING_MAP) if (k in settings) await cfg.update(cfgKey, clampInt(settings[k], def, min, max), vscode.ConfigurationTarget.Global);
+      for (const [k, cfgKey, def] of STR_SETTING_MAP) if (k in settings) await cfg.update(cfgKey, String(settings[k] || def), vscode.ConfigurationTarget.Global);
       this.sendNotify('success', t('msg.settingsSaved'));
       this.postStateToWebview();
-    } catch (err: any) {
-      this.sendNotify('error', t('err.saveSettingsFailed', err?.message || String(err)));
-    }
+    } catch (err: any) { this.sendNotify('error', t('err.saveSettingsFailed', err?.message || String(err))); }
   }
 
   public async handleReauthAccount(accountId: string): Promise<void> {
+    if (this.isOperating) return;
     const target = this.store.get(accountId);
     if (!target) { this.sendNotify('error', t('err.accountMissing')); return; }
     await this.withOperating(t('msg.reauthRunning', this.displayLabel(target)), 'err.reauthFailed', async () => {
@@ -644,16 +575,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     });
   }
 
-  private async handleUpdateAccountMeta(
-    accountId: string,
-    displayName: string | undefined,
-    notes: string,
-    tags: string[]
-  ): Promise<void> {
+  private async handleUpdateAccountMeta(accountId: string, displayName: string | undefined, notes: string, tags: string[]): Promise<void> {
     if (!accountId) return;
     if (typeof (this.store as any).updateMeta === 'function') {
-      const ok = await (this.store as any).updateMeta(accountId, { displayName, notes, tags });
-      if (ok === false) { this.sendNotify('error', t('err.accountMissing')); return; }
+      if ((await (this.store as any).updateMeta(accountId, { displayName, notes, tags })) === false) { this.sendNotify('error', t('err.accountMissing')); return; }
     } else {
       if (displayName !== undefined) await (this.store as any).updateDisplayName?.(accountId, displayName);
       await this.store.updateNotes?.(accountId, notes);
@@ -664,16 +589,25 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
   }
 
   private getHtmlForWebview(webview: vscode.Webview): string {
+    const htmlPath = path.join(this._extensionUri.fsPath, 'resources', 'webview', 'sidebar.html');
+    let rawHtml: string;
+    try {
+      const mtimeMs = fs.statSync(htmlPath).mtimeMs;
+      if (this.htmlTemplateCache && this.htmlTemplateCache.path === htmlPath && this.htmlTemplateCache.mtimeMs === mtimeMs) {
+        rawHtml = this.htmlTemplateCache.raw;
+      } else {
+        rawHtml = fs.readFileSync(htmlPath, 'utf8');
+        this.htmlTemplateCache = { path: htmlPath, mtimeMs, raw: rawHtml };
+      }
+    } catch { return `<!DOCTYPE html><html><body><h3>${t('err.htmlMissing')}: ${htmlPath}</h3></body></html>`; }
+
     const nonce = crypto.randomBytes(16).toString('base64');
+    const cacheBust = Date.now();
     const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'resources', 'webview', 'main.css'));
     const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this._extensionUri, 'resources', 'webview', 'sidebar.js'));
-    const htmlPath = path.join(this._extensionUri.fsPath, 'resources', 'webview', 'sidebar.html');
-    if (!fs.existsSync(htmlPath)) return `<!DOCTYPE html><html><body><h3>${t('err.htmlMissing')}: ${htmlPath}</h3></body></html>`;
-
-    const cacheBust = Date.now();
     const dict = getLangDict();
     const dictJson = JSON.stringify(dict).replace(/<\//g, '<\\/');
-    return fs.readFileSync(htmlPath, 'utf8')
+    return rawHtml
       .replaceAll('{{NONCE}}', () => nonce)
       .replaceAll('{{CSP_SOURCE}}', () => webview.cspSource)
       .replaceAll('{{STYLE_URI}}', () => `${styleUri.toString()}?v=${cacheBust}`)

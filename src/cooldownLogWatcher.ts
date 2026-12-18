@@ -8,37 +8,14 @@ import { readHostLoginUid } from './hostSession';
 const { PATHS } = constants;
 
 /**
- * 模型级 429 冷却与 5.0.0 运行态信号的被动监听。
- * - 兼容 CodeBuddy 4.x ([ResultHandler.handleError] errorMessage) 与 5.0.0 ([AgentSessionManager] execute ERROR) 双版本日志
- * - 所有事件行严格锚定「时间戳 [级别] 模块名」行首防对话复述误判，解析错误仅打日志不冒泡
- * - 5.0.0 运行期增量出现 execute SUCCESS / rate-limit/progress 时发轻量 quotaHint / usageLog，驱动低频按需同步
+ * 模型级 429 冷却与 5.0.0 运行态信号的被动监听（兼容 4.x 与 5.0.0 双版本日志）。
  */
-
-export interface CooldownEvent {
-  modelId: string;
-  resetAt: number;
-  hitAt: number;
-  requestId: string;
-}
-
+export interface CooldownEvent { modelId: string; resetAt: number; hitAt: number; requestId: string; }
 export interface ModelQuotaSnapshot {
-  modelId: string;
-  usedPercent: number;
-  remainPercent: number;
-  resetAt: number;
-  exhausted: boolean;
-  status: 'exhausted' | 'low' | 'normal' | 'unused';
-  sharedModels?: string[];
-  updatedAt: number;
+  modelId: string; usedPercent: number; remainPercent: number; resetAt: number; exhausted: boolean;
+  status: 'exhausted' | 'low' | 'normal' | 'unused'; sharedModels?: string[]; updatedAt: number;
 }
-
-export interface ModelQuotaMeta {
-  updatedAt: number;
-  source: 'api';
-  unsupported?: boolean;
-  error?: string;
-}
-
+export interface ModelQuotaMeta { updatedAt: number; source: 'api'; unsupported?: boolean; error?: string; }
 export interface CooldownEventFile {
   byUid: Record<string, Record<string, CooldownEvent>>;
   quotaByUid?: Record<string, Record<string, ModelQuotaSnapshot>>;
@@ -47,15 +24,7 @@ export interface CooldownEventFile {
   updatedAt: number;
   modelNames: Record<string, string>;
 }
-
-export interface ParsedErrorLine {
-  code: number;
-  model: string;
-  message: string;
-  requestId: string;
-  hitAt: number;
-  conversationId?: string;
-}
+export interface ParsedErrorLine { code: number; model: string; message: string; requestId: string; hitAt: number; conversationId?: string; }
 
 const ERROR_MARKER = '[ResultHandler.handleError] errorMessage ';
 const USAGE_LOG_MARKER = 'Agent execution successful with usage:';
@@ -72,67 +41,72 @@ const RESET_PATTERN = /(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\s+U
 const UID_PATTERNS = [/identity=\{"uid":"([0-9a-f-]{36})"/, /currentUid:\s*([0-9a-f-]{36})/];
 const SESSION_DIR_PATTERN = /^\d{8}T\d{6}$/;
 
-/** 把「2026-11-05 22:48:00 UTC+8」（或 5.0.0 省略后缀按 UTC+8）换算成 epoch 毫秒；解析不出来必须抛错 */
+let cooldownCache: { filePath: string; mtimeMs: number; size: number; data: CooldownEventFile } | null = null;
+
+function cloneNestedRecord<T extends Record<string, any>>(src?: Record<string, Record<string, T>>): Record<string, Record<string, T>> {
+  const out: Record<string, Record<string, T>> = {};
+  if (!src) return out;
+  for (const uid of Object.keys(src)) {
+    const inner = src[uid];
+    const copy: Record<string, T> = {};
+    for (const k of Object.keys(inner)) {
+      const v = inner[k];
+      copy[k] = Array.isArray((v as any)?.sharedModels) ? { ...v, sharedModels: [...(v as any).sharedModels] } : { ...v };
+    }
+    out[uid] = copy;
+  }
+  return out;
+}
+
+function cloneCooldownFile(src: CooldownEventFile): CooldownEventFile {
+  const quotaMetaByUid: Record<string, ModelQuotaMeta> = {};
+  if (src.quotaMetaByUid) for (const uid of Object.keys(src.quotaMetaByUid)) quotaMetaByUid[uid] = { ...src.quotaMetaByUid[uid] };
+  return {
+    byUid: cloneNestedRecord(src.byUid),
+    quotaByUid: cloneNestedRecord(src.quotaByUid),
+    quotaMetaByUid,
+    seenRequestIds: src.seenRequestIds.slice(),
+    updatedAt: src.updatedAt,
+    modelNames: { ...src.modelNames }
+  };
+}
+
 export function parseResetAt(msg: string): number {
   const m = RESET_PATTERN.exec(msg || '');
   if (!m) throw new Error(`429 响应里没有可解析的重置时刻: ${msg}`);
   const [, ys, mos, ds, hs, mis, ss, sign, offH, offM] = m;
-  const offsetMinutes = sign
-    ? (Number(offH) * 60 + Number(offM || 0)) * (sign === '+' ? 1 : -1)
-    : 8 * 60;
+  const offsetMinutes = sign ? (Number(offH) * 60 + Number(offM || 0)) * (sign === '+' ? 1 : -1) : 8 * 60;
   const epoch = Date.UTC(Number(ys), Number(mos) - 1, Number(ds), Number(hs), Number(mis), Number(ss)) - offsetMinutes * 60_000;
   if (!Number.isFinite(epoch)) throw new Error(`429 响应里的重置时刻不是有效时间: ${msg}`);
   return epoch;
 }
 
-function parseLocalLogTimestamp(datePart: string, timePart: string): number {
-  const ts = Date.parse(`${datePart}T${timePart}`);
-  return Number.isFinite(ts) ? ts : Date.now();
-}
-
-/** 解析 4.x 宿主日志 errorMessage 行；非标准 [error] 行首返回 null，损坏 JSON 抛错 */
 export function parseErrorLine(line: string): ParsedErrorLine | null {
   if (!EVENT_LINE_RE.test(line)) return null;
   const raw = line.slice(line.indexOf(ERROR_MARKER) + ERROR_MARKER.length).trim();
   let obj: any;
-  try {
-    obj = JSON.parse(raw);
-  } catch (err: any) {
-    throw new Error(`宿主日志 errorMessage 不是合法 JSON: ${err.message} | ${raw.slice(0, 160)}`);
-  }
-  const e = obj && obj.error;
+  try { obj = JSON.parse(raw); }
+  catch (err: any) { throw new Error(`宿主日志 errorMessage 不是合法 JSON: ${err.message} | ${raw.slice(0, 160)}`); }
+  const e = obj?.error;
   if (!e || typeof e !== 'object') return null;
-  return {
-    code: Number(e.code),
-    model: String(e.model || ''),
-    message: String(e.message || ''),
-    requestId: String(e.requestId || obj.requestId || ''),
-    hitAt: Number(obj.createTime) || Date.now()
-  };
+  return { code: Number(e.code), model: String(e.model || ''), message: String(e.message || ''), requestId: String(e.requestId || obj.requestId || ''), hitAt: Number(obj.createTime) || Date.now() };
 }
 
-/** 解析 CodeBuddy 5.0.0 [AgentSessionManager] execute ERROR 行；严格锚定行首防对话复述污染 */
 export function parseV5ErrorLine(
-  line: string,
-  conversationModels?: ReadonlyMap<string, string>,
-  fallbackModel: string = ''
+  line: string, conversationModels?: ReadonlyMap<string, string>, fallbackModel: string = ''
 ): ParsedErrorLine | null {
   const m = V5_ERROR_LINE_RE.exec(line);
   if (!m) return null;
   const [, datePart, timePart, conversationId, codeStr, traceId, message] = m;
   const code = Number(codeStr);
   if (!Number.isFinite(code)) return null;
-  const mappedModel = (conversationModels?.get(conversationId) || fallbackModel || '').trim();
-  const hitAt = parseLocalLogTimestamp(datePart, timePart);
-  const reqKey = traceId && traceId !== 'undefined'
-    ? traceId
-    : `v5:${conversationId}:${datePart}T${timePart}`;
+  const ts = Date.parse(`${datePart}T${timePart}`);
   return {
     code,
-    model: mappedModel,
+    model: (conversationModels?.get(conversationId) || fallbackModel || '').trim(),
     message: message.trim(),
-    requestId: reqKey,
-    hitAt,
+    requestId: traceId && traceId !== 'undefined' ? traceId : `v5:${conversationId}:${datePart}T${timePart}`,
+    hitAt: Number.isFinite(ts) ? ts : Date.now(),
     conversationId
   };
 }
@@ -142,8 +116,7 @@ export function extractV5SessionModel(line: string): { conversationId: string; m
   if (!m) return null;
   const conversationId = m[1].trim();
   const modelId = m[2].trim();
-  if (!conversationId || !modelId || modelId.startsWith('custom-local:')) return null;
-  return { conversationId, modelId };
+  return conversationId && modelId && !modelId.startsWith('custom-local:') ? { conversationId, modelId } : null;
 }
 
 export function extractUid(line: string): string {
@@ -155,57 +128,63 @@ export function extractUid(line: string): string {
 }
 
 function validateCooldownFile(parsed: any): CooldownEventFile {
-  if (
-    !parsed || typeof parsed !== 'object' ||
-    !parsed.byUid || typeof parsed.byUid !== 'object' ||
-    !Array.isArray(parsed.seenRequestIds) || typeof parsed.updatedAt !== 'number'
-  ) {
+  if (!parsed || typeof parsed !== 'object' || !parsed.byUid || typeof parsed.byUid !== 'object' || !Array.isArray(parsed.seenRequestIds) || typeof parsed.updatedAt !== 'number') {
     throw new Error('模型冷却记录文件结构异常');
   }
-  if (parsed.modelNames !== undefined && (!parsed.modelNames || typeof parsed.modelNames !== 'object')) {
-    throw new Error('模型冷却记录里的显示名表结构异常');
-  }
-  if (parsed.quotaByUid !== undefined && (!parsed.quotaByUid || typeof parsed.quotaByUid !== 'object' || Array.isArray(parsed.quotaByUid))) {
-    throw new Error('模型冷却记录里的免费额度快照结构异常');
-  }
-  if (parsed.quotaMetaByUid !== undefined && (!parsed.quotaMetaByUid || typeof parsed.quotaMetaByUid !== 'object' || Array.isArray(parsed.quotaMetaByUid))) {
-    throw new Error('模型冷却记录里的免费额度元数据异常');
-  }
+  const checkMap = (val: any, label: string) => {
+    if (val !== undefined && (!val || typeof val !== 'object' || Array.isArray(val))) throw new Error(label);
+  };
+  if (parsed.modelNames !== undefined && (!parsed.modelNames || typeof parsed.modelNames !== 'object')) throw new Error('模型冷却记录里的显示名表结构异常');
+  checkMap(parsed.quotaByUid, '模型冷却记录里的免费额度快照结构异常');
+  checkMap(parsed.quotaMetaByUid, '模型冷却记录里的免费额度元数据异常');
   parsed.modelNames = parsed.modelNames || {};
   parsed.quotaByUid = parsed.quotaByUid || {};
   parsed.quotaMetaByUid = parsed.quotaMetaByUid || {};
   return parsed as CooldownEventFile;
 }
 
+/** 读取冷却/免费额度文件（stat 指纹未变时走进程内快照缓存，文件损坏/缺失语义严格不变） */
 export function loadCooldownEvents(): CooldownEventFile {
-  const res = readJsonFileSafe<any>(PATHS.COOLDOWN_EVENTS_FILE);
-  if (res.status === 'missing') {
-    return { byUid: {}, quotaByUid: {}, quotaMetaByUid: {}, seenRequestIds: [], updatedAt: 0, modelNames: {} };
+  const target = PATHS.COOLDOWN_EVENTS_FILE;
+  try {
+    const st = fs.statSync(target);
+    if (cooldownCache && cooldownCache.filePath === target && cooldownCache.mtimeMs === st.mtimeMs && cooldownCache.size === st.size) {
+      return cloneCooldownFile(cooldownCache.data);
+    }
+    const res = readJsonFileSafe<any>(target);
+    if (res.status === 'missing') {
+      cooldownCache = null;
+      return { byUid: {}, quotaByUid: {}, quotaMetaByUid: {}, seenRequestIds: [], updatedAt: 0, modelNames: {} };
+    }
+    if (res.status === 'error') { cooldownCache = null; throw res.error; }
+    const valid = validateCooldownFile(res.data);
+    cooldownCache = { filePath: target, mtimeMs: st.mtimeMs, size: st.size, data: cloneCooldownFile(valid) };
+    return valid;
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      cooldownCache = null;
+      return { byUid: {}, quotaByUid: {}, quotaMetaByUid: {}, seenRequestIds: [], updatedAt: 0, modelNames: {} };
+    }
+    cooldownCache = null;
+    throw err;
   }
-  if (res.status === 'error') throw res.error;
-  return validateCooldownFile(res.data);
 }
 
 export function pruneAndSaveCooldownEvents(file: CooldownEventFile): CooldownEventFile {
   const now = Date.now();
   for (const uid of Object.keys(file.byUid)) {
-    for (const model of Object.keys(file.byUid[uid])) {
-      if (!(file.byUid[uid][model].resetAt > now)) delete file.byUid[uid][model];
-    }
+    for (const model of Object.keys(file.byUid[uid])) if (!(file.byUid[uid][model].resetAt > now)) delete file.byUid[uid][model];
     if (Object.keys(file.byUid[uid]).length === 0) delete file.byUid[uid];
   }
   if (file.quotaByUid) {
     for (const uid of Object.keys(file.quotaByUid)) {
       const map = file.quotaByUid[uid];
-      if (!map || typeof map !== 'object') {
-        delete file.quotaByUid[uid];
-        continue;
-      }
+      if (!map || typeof map !== 'object') { delete file.quotaByUid[uid]; continue; }
       for (const model of Object.keys(map)) {
         const snap = map[model];
-        const expiredByReset = snap && snap.resetAt > 0 && snap.resetAt <= now;
-        const staleWithoutReset = snap && !(snap.resetAt > 0) && now - (snap.updatedAt || 0) > QUOTA_STALE_MAX_AGE_MS;
-        if (!snap || expiredByReset || staleWithoutReset) delete map[model];
+        if (!snap || (snap.resetAt > 0 && snap.resetAt <= now) || (!(snap.resetAt > 0) && now - (snap.updatedAt || 0) > QUOTA_STALE_MAX_AGE_MS)) {
+          delete map[model];
+        }
       }
       if (Object.keys(map).length === 0) delete file.quotaByUid[uid];
     }
@@ -213,6 +192,12 @@ export function pruneAndSaveCooldownEvents(file: CooldownEventFile): CooldownEve
   file.seenRequestIds = file.seenRequestIds.slice(-MAX_SEEN);
   file.updatedAt = now;
   atomicWriteJsonSync(PATHS.COOLDOWN_EVENTS_FILE, file, 2);
+  try {
+    const st = fs.statSync(PATHS.COOLDOWN_EVENTS_FILE);
+    cooldownCache = { filePath: PATHS.COOLDOWN_EVENTS_FILE, mtimeMs: st.mtimeMs, size: st.size, data: cloneCooldownFile(file) };
+  } catch {
+    cooldownCache = null;
+  }
   return file;
 }
 
@@ -225,9 +210,7 @@ function resolveHostLogDirs(): string[] {
     if (!seen.has(norm)) { seen.add(norm); dirs.push(dir); }
   };
   try {
-    const dataDirs: unknown = typeof (constants as any).resolveHostDataDirs === 'function'
-      ? (constants as any).resolveHostDataDirs()
-      : null;
+    const dataDirs: unknown = typeof (constants as any).resolveHostDataDirs === 'function' ? (constants as any).resolveHostDataDirs() : null;
     if (Array.isArray(dataDirs)) {
       for (const d of dataDirs) {
         if (typeof d === 'string' && d.trim()) {
@@ -259,16 +242,10 @@ export class CooldownLogWatcher extends EventEmitter {
     if (this.started) return;
     this.started = true;
     try {
-      const logRoots = resolveHostLogDirs().filter(dir => fs.existsSync(dir));
-      if (logRoots.length === 0) {
-        console.warn('[BuddyRelay] 宿主日志目录不存在，模型冷却被动记录未启动:', resolveHostLogDirs().join(', '));
-        return;
-      }
+      const logRoots = resolveHostLogDirs().filter((dir) => fs.existsSync(dir));
+      if (logRoots.length === 0) { console.warn('[BuddyRelay] 宿主日志目录不存在，模型冷却被动记录未启动:', resolveHostLogDirs().join(', ')); return; }
       const sessions = this.collectActiveSessionDirs(logRoots);
-      if (sessions.length === 0) {
-        console.warn('[BuddyRelay] 宿主日志目录里没有近期会话，模型冷却被动记录未启动:', logRoots.join(', '));
-        return;
-      }
+      if (sessions.length === 0) { console.warn('[BuddyRelay] 宿主日志目录里没有近期会话，模型冷却被动记录未启动:', logRoots.join(', ')); return; }
       this.modelNames = loadCooldownEvents().modelNames;
       for (const dir of sessions) this.refreshLogFiles(dir, true);
     } catch (err: any) {
@@ -279,10 +256,8 @@ export class CooldownLogWatcher extends EventEmitter {
   private collectActiveSessionDirs(logRoots: string[]): string[] {
     const dirs: string[] = [];
     for (const root of logRoots) {
-      try {
-        const recent = fs.readdirSync(root).filter(n => SESSION_DIR_PATTERN.test(n)).sort().slice(-4).map(n => path.join(root, n));
-        dirs.push(...recent);
-      } catch { /* ignore unreadable root */ }
+      try { dirs.push(...fs.readdirSync(root).filter((n) => SESSION_DIR_PATTERN.test(n)).sort().slice(-4).map((n) => path.join(root, n))); }
+      catch { /* ignore unreadable root */ }
     }
     return dirs;
   }
@@ -297,11 +272,8 @@ export class CooldownLogWatcher extends EventEmitter {
         const file = path.join(dir, name);
         if (this.knownFiles.has(file)) continue;
         this.knownFiles.add(file);
-        try {
-          this.consumeFile(file, true, !isStartup);
-        } catch (err: any) {
-          console.warn('[BuddyRelay] 冷却日志文件初次扫描失败:', file, err.message);
-        }
+        try { this.consumeFile(file, true, !isStartup); }
+        catch (err: any) { console.warn('[BuddyRelay] 冷却日志文件初次扫描失败:', file, err.message); }
         this.watchFile(file);
       }
     }
@@ -317,7 +289,7 @@ export class CooldownLogWatcher extends EventEmitter {
           this.scheduleConsume(filename ? path.join(dir, filename) : file);
         }
       });
-      watcher.on('error', err => console.warn('[BuddyRelay] 冷却日志监听出错:', err));
+      watcher.on('error', (err) => console.warn('[BuddyRelay] 冷却日志监听出错:', err));
       this.watchers.push(watcher);
     } catch (err: any) {
       this.watchedDirs.delete(dir);
@@ -333,22 +305,16 @@ export class CooldownLogWatcher extends EventEmitter {
       const files = Array.from(this.pendingFiles);
       this.pendingFiles.clear();
       try {
-        const logRoots = resolveHostLogDirs().filter(dir => fs.existsSync(dir));
-        for (const dir of this.collectActiveSessionDirs(logRoots)) this.refreshLogFiles(dir, false);
-      } catch (err: any) {
-        console.warn('[BuddyRelay] 冷却日志文件扫描失败:', err.message);
-      }
+        for (const dir of this.collectActiveSessionDirs(resolveHostLogDirs().filter((d) => fs.existsSync(d)))) {
+          this.refreshLogFiles(dir, false);
+        }
+      } catch (err: any) { console.warn('[BuddyRelay] 冷却日志文件扫描失败:', err.message); }
       for (const f of files) {
         try {
-          if (!this.knownFiles.has(f)) {
-            this.knownFiles.add(f);
-            this.consumeFile(f, true, true);
-          } else {
-            this.consumeFile(f, false, true);
-          }
-        } catch (err: any) {
-          console.warn('[BuddyRelay] 冷却日志解析失败:', err.message);
-        }
+          const isNew = !this.knownFiles.has(f);
+          if (isNew) this.knownFiles.add(f);
+          this.consumeFile(f, isNew, true);
+        } catch (err: any) { console.warn('[BuddyRelay] 冷却日志解析失败:', err.message); }
       }
     }, 150);
   }
@@ -356,15 +322,11 @@ export class CooldownLogWatcher extends EventEmitter {
   private consumeFile(file: string, initial: boolean, allowRateLimitEmit: boolean): void {
     let size: number;
     try { size = fs.statSync(file).size; } catch { return; }
-    const START_LIMIT = 2 * 1024 * 1024;
     let prev = this.offsets.get(file);
-    if (prev === undefined) prev = initial ? Math.max(0, size - START_LIMIT) : size;
-    if (size <= prev) {
-      this.offsets.set(file, size);
-      return;
-    }
+    if (prev === undefined) prev = initial ? Math.max(0, size - 2 * 1024 * 1024) : size;
+    if (size <= prev) { this.offsets.set(file, size); return; }
     const fd = fs.openSync(file, 'r');
-    const buf = Buffer.alloc(size - prev);
+    const buf = Buffer.allocUnsafe(size - prev);
     let read = 0;
     try { read = fs.readSync(fd, buf, 0, buf.length, prev); } finally { fs.closeSync(fd); }
     this.offsets.set(file, prev + read);
@@ -381,74 +343,54 @@ export class CooldownLogWatcher extends EventEmitter {
   }
 
   private processLine(file: string, line: string, allowRateLimitEmit: boolean): void {
-    const uid = extractUid(line);
-    if (uid) this.uids.set(file, uid);
-    this.learnModelName(line);
+    if (!line) return;
+    if (line.includes('uid') || line.includes('Uid')) {
+      const uid = extractUid(line);
+      if (uid) this.uids.set(file, uid);
+    }
+    if (line.includes('model=') || line.includes('model: ')) this.learnModelName(line);
 
-    const v5Model = extractV5SessionModel(line);
-    if (v5Model) {
-      let map = this.conversationModels.get(file);
-      if (!map) {
-        map = new Map<string, string>();
-        this.conversationModels.set(file, map);
+    if (line.includes('session config synced')) {
+      const v5Model = extractV5SessionModel(line);
+      if (v5Model) {
+        let map = this.conversationModels.get(file);
+        if (!map) { map = new Map<string, string>(); this.conversationModels.set(file, map); }
+        map.set(v5Model.conversationId, v5Model.modelId);
+        if (map.size > 100) { const oldest = map.keys().next().value; if (oldest) map.delete(oldest); }
+        this.lastModels.set(file, v5Model.modelId);
       }
-      map.set(v5Model.conversationId, v5Model.modelId);
-      if (map.size > 100) {
-        const oldest = map.keys().next().value;
-        if (oldest) map.delete(oldest);
-      }
-      this.lastModels.set(file, v5Model.modelId);
     }
 
     if (allowRateLimitEmit) {
       const currentUid = this.uids.get(file) || '';
-      if (line.includes(USAGE_LOG_MARKER)) {
-        this.emit('usageLog', { file, uid: currentUid });
-      } else if (V5_EXECUTE_SUCCESS_RE.test(line)) {
+      if (line.includes(USAGE_LOG_MARKER)) this.emit('usageLog', { file, uid: currentUid });
+      else if (line.includes('execute SUCCESS:') && V5_EXECUTE_SUCCESS_RE.test(line)) {
         this.emit('usageLog', { file, uid: currentUid });
         this.emit('quotaHint', { file, uid: currentUid, reason: 'execute_success' });
-      } else if (V5_RATE_LIMIT_PROGRESS_RE.test(line)) {
+      } else if (line.includes('rate-limit/progress') && V5_RATE_LIMIT_PROGRESS_RE.test(line)) {
         this.emit('quotaHint', { file, uid: currentUid, reason: 'rate_limit_progress' });
       }
     }
 
     let parsed: ParsedErrorLine | null = null;
-    if (EVENT_LINE_RE.test(line)) {
-      try {
-        parsed = parseErrorLine(line);
-      } catch (err: any) {
-        console.warn('[BuddyRelay] 宿主 429 事件行解析失败（已跳过，不影响其他行）:', err.message);
-        return;
-      }
-    } else if (V5_ERROR_LINE_RE.test(line)) {
+    if (line.includes(ERROR_MARKER) && EVENT_LINE_RE.test(line)) {
+      try { parsed = parseErrorLine(line); }
+      catch (err: any) { console.warn('[BuddyRelay] 宿主 429 事件行解析失败（已跳过，不影响其他行）:', err.message); return; }
+    } else if (line.includes('execute ERROR:') && V5_ERROR_LINE_RE.test(line)) {
       parsed = parseV5ErrorLine(line, this.conversationModels.get(file), this.lastModels.get(file) || '');
-      if (allowRateLimitEmit) {
-        this.emit('quotaHint', { file, uid: this.uids.get(file) || '', reason: 'execute_error' });
-      }
-    } else {
-      return;
-    }
+      if (allowRateLimitEmit) this.emit('quotaHint', { file, uid: this.uids.get(file) || '', reason: 'execute_error' });
+    } else return;
 
     if (!parsed || parsed.code !== RATE_LIMIT_CODE) return;
-    try {
-      this.record(parsed, file, allowRateLimitEmit);
-    } catch (err: any) {
-      console.warn('[BuddyRelay] 429 记录写入失败（已跳过）:', err.message);
-    }
+    try { this.record(parsed, file, allowRateLimitEmit); }
+    catch (err: any) { console.warn('[BuddyRelay] 429 记录写入失败（已跳过）:', err.message); }
   }
 
   private learnModelName(line: string): void {
-    let id = '';
-    let name = '';
     const byId = /model=([a-z0-9._-]+) \(([^)]+)\)/i.exec(line);
-    const byName = /model: ([A-Za-z0-9._-]+) \(([a-z0-9._-]+)\)/.exec(line);
-    if (byId) {
-      id = byId[1];
-      name = byId[2].trim();
-    } else if (byName) {
-      name = byName[1].trim();
-      id = byName[2];
-    }
+    const byName = !byId ? /model: ([A-Za-z0-9._-]+) \(([a-z0-9._-]+)\)/.exec(line) : null;
+    const id = byId ? byId[1] : (byName ? byName[2] : '');
+    const name = byId ? byId[2].trim() : (byName ? byName[1].trim() : '');
     if (!id || !name || this.modelNames[id] === name) return;
     this.modelNames[id] = name;
     try {
@@ -458,19 +400,13 @@ export class CooldownLogWatcher extends EventEmitter {
         this.modelNames = events.modelNames;
         pruneAndSaveCooldownEvents(events);
       });
-    } catch (err: any) {
-      console.warn('[BuddyRelay] 模型显示名保存失败:', err.message);
-    }
+    } catch (err: any) { console.warn('[BuddyRelay] 模型显示名保存失败:', err.message); }
   }
 
   private record(parsed: ParsedErrorLine, file: string, allowRateLimitEmit: boolean): void {
     let resetAt: number;
-    try {
-      resetAt = parseResetAt(parsed.message);
-    } catch (err: any) {
-      console.warn('[BuddyRelay] 429 记录缺少可解析的重置时刻，已跳过:', err.message);
-      return;
-    }
+    try { resetAt = parseResetAt(parsed.message); }
+    catch (err: any) { console.warn('[BuddyRelay] 429 记录缺少可解析的重置时刻，已跳过:', err.message); return; }
     let uid = this.uids.get(file) || '';
     if (!uid) {
       try { uid = readHostLoginUid(); } catch (err: any) { console.warn('[BuddyRelay] 读取宿主登录态失败:', err.message); }
@@ -493,27 +429,18 @@ export class CooldownLogWatcher extends EventEmitter {
     if (!updated) return;
 
     this.emit('change', updated);
-
     const now = Date.now();
     const ageMs = now - parsed.hitAt;
-    if (allowRateLimitEmit && ageMs <= RATE_LIMIT_NOTIFY_MAX_AGE_MS && ageMs >= -RATE_LIMIT_NOTIFY_MAX_AGE_MS && resetAt > now) {
+    if (allowRateLimitEmit && Math.abs(ageMs) <= RATE_LIMIT_NOTIFY_MAX_AGE_MS && resetAt > now) {
       this.emit('rateLimit', { uid, model: parsed.model, resetAt, hitAt: parsed.hitAt });
     }
   }
 
   public stop(): void {
-    for (const w of this.watchers) {
-      try { w.close(); } catch { /* 已关闭 */ }
-    }
+    for (const w of this.watchers) { try { w.close(); } catch { /* ignore */ } }
     this.watchers = [];
-    this.watchedDirs.clear();
-    this.knownFiles.clear();
-    this.offsets.clear();
-    this.tails.clear();
-    this.uids.clear();
-    this.conversationModels.clear();
-    this.lastModels.clear();
-    this.pendingFiles.clear();
+    this.watchedDirs.clear(); this.knownFiles.clear(); this.offsets.clear(); this.tails.clear();
+    this.uids.clear(); this.conversationModels.clear(); this.lastModels.clear(); this.pendingFiles.clear();
     if (this.pendingTimer) { clearTimeout(this.pendingTimer); this.pendingTimer = null; }
     this.started = false;
   }

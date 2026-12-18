@@ -2,13 +2,9 @@ import type { HostEdition } from './types';
 
 export type { HostEdition } from './types';
 
-function readHostAppName(): string {
-  try {
-    const vs = require('vscode');
-    return String(vs?.env?.appName || '');
-  } catch {
-    return '';
-  }
+/** 惰性安全加载 vscode 模块（纯 Node 离线测试或独立运行时返回 null） */
+export function getVscodeSafe(): any | null {
+  try { return require('vscode'); } catch { return null; }
 }
 
 /**
@@ -16,16 +12,9 @@ function readHostAppName(): string {
  * 无法判定时按国内处理 —— 功能降级只发生在"确认国际"分支, 不误伤主场景。
  */
 export function detectHostEdition(): HostEdition {
-  const name = readHostAppName().toLowerCase();
-  if (!name) {
-    return 'cn';
-  }
-  if (name.includes('workbuddy')) {
-    return 'cn';
-  }
-  if (name.includes('codebuddy')) {
-    return name.includes('cn') ? 'cn' : 'intl';
-  }
+  const name = String(getVscodeSafe()?.env?.appName || '').toLowerCase();
+  if (!name || name.includes('workbuddy')) return 'cn';
+  if (name.includes('codebuddy')) return name.includes('cn') ? 'cn' : 'intl';
   return 'cn';
 }
 

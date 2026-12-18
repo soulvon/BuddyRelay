@@ -12,33 +12,37 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+// 按耗时从长到短排列（LJF），配合自适应并发度最大化缩减关键路径
 const GATES = [
+  'scripts/test_switch_resilience.mjs',
   'scripts/test_patch_anchor.mjs',
   'scripts/test_elevated_patch.mjs',
-  'scripts/test_switch_resilience.mjs',
   'scripts/test_multiwindow_sync.mjs',
-  'scripts/check_i18n_keys.mjs',
-  'scripts/check_webview_injection.mjs',
-  'scripts/check_ui_guards.mjs',
-  'scripts/check_button_gates.mjs',
-  'scripts/check_icon_gates.mjs',
-  'scripts/check_architecture_and_security.mjs',
-  'scripts/verify_card_actions_e2e.mjs',
-  'scripts/test_v040_features.mjs',
-  'scripts/test_model_cooldown.mjs',
-  'scripts/test_model_free_quota.mjs',
-  'scripts/test_ui_interactions.mjs',
-  'scripts/test_bugfix_regression.mjs',
-  'scripts/test_token_ledger.mjs',
-  'scripts/test_enterprise_support.mjs',
   'scripts/test_http_resilience.mjs',
   'scripts/test_personal_quota_refresh.mjs',
-  'scripts/test_usage_daily_grants.mjs'
+  'scripts/test_oauth_reauth_retry.mjs',
+  'scripts/check_ui_guards.mjs',
+  'scripts/test_enterprise_support.mjs',
+  'scripts/test_v040_features.mjs',
+  'scripts/test_model_free_quota.mjs',
+  'scripts/test_bugfix_regression.mjs',
+  'scripts/check_architecture_and_security.mjs',
+  'scripts/verify_card_actions_e2e.mjs',
+  'scripts/test_usage_daily_grants.mjs',
+  'scripts/test_token_ledger.mjs',
+  'scripts/check_webview_injection.mjs',
+  'scripts/check_i18n_keys.mjs',
+  'scripts/test_model_cooldown.mjs',
+  'scripts/test_ui_interactions.mjs',
+  'scripts/check_button_gates.mjs',
+  'scripts/check_icon_gates.mjs'
 ];
 
+// Windows 下实测 6 并发是冷启动与磁盘 I/O 的最佳甜点（过高会触发进程与杀软扫描抖动）
+const defaultConc = Math.min(GATES.length, 6);
 const concArg = process.argv.find((a) => a.startsWith('--concurrency='));
-const parsedConc = concArg ? Number(concArg.split('=')[1]) : 6;
-const CONCURRENCY = Number.isFinite(parsedConc) && parsedConc > 0 ? Math.min(parsedConc, GATES.length) : 6;
+const parsedConc = concArg ? Number(concArg.split('=')[1]) : defaultConc;
+const CONCURRENCY = Number.isFinite(parsedConc) && parsedConc > 0 ? Math.min(parsedConc, GATES.length) : defaultConc;
 
 function runOne(relPath) {
   const start = Date.now();

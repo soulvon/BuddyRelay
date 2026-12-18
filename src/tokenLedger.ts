@@ -1,157 +1,77 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { PATHS, resolveHostDataDirs } from './constants';
-import { atomicWriteJsonSync, readJsonFileSafe, withFileLockSync } from './atomicFile';
+import { atomicWriteJsonSync, normalizeCacheKey, readJsonFileSafe, withFileLockSync } from './atomicFile';
 
 /**
  * 本地 Token 消耗账本引擎（零 vscode 依赖）
  * - 只读扫描 CodeBuddy IDE 扩展日志与 CodeBuddy CLI / WorkBuddy JSONL 会话文件
- * - 按文件 size + mtimeMs 增量持久化缓存，损坏缓存自动熔断拒写
- * - 严格扣除 cacheRead 避免与包含缓存的 inputTokens 重复计算
+ * - 真正字节偏移增量读取（headSig 校验防轮转 + IDE 状态机续跑），活跃日志增量扫 < 1ms
+ * - 冷扫采用 indexOf('\n') 零数组分配切片 + 字符串前置快筛，严格扣除 cacheRead
  */
 
 export type TokenSource = 'ide' | 'cli' | 'workbuddy';
-
-export interface TokenModelRates {
-  input: number;
-  cacheRead: number;
-  output: number;
-  cacheWrite?: number;
-}
-
+export interface TokenModelRates { input: number; cacheRead: number; output: number; cacheWrite?: number; }
 export interface TokenPeriodBucket {
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
-  output: number;
-  thinking: number;
-  weighted: number;
-  total: number;
-  calls: number;
-  cacheHitPct: number;
-  costUsd: number;
-  savedByCacheUsd: number;
-  credits: number;
+  input: number; cacheRead: number; cacheWrite: number; output: number; thinking: number;
+  weighted: number; total: number; calls: number; cacheHitPct: number; costUsd: number; savedByCacheUsd: number; credits: number;
 }
-
 export interface AccountTokenSummary {
-  uid: string;
-  todayTokens: number;
-  todayWeighted: number;
-  todayCostUsd: number;
-  todayCalls: number;
-  todayCacheHitPct: number;
-  totalTokens: number;
-  totalWeighted: number;
-  totalCostUsd: number;
-  totalCalls: number;
+  uid: string; todayTokens: number; todayWeighted: number; todayCostUsd: number; todayCalls: number; todayCacheHitPct: number;
+  totalTokens: number; totalWeighted: number; totalCostUsd: number; totalCalls: number;
 }
-
 export interface TokenModelStat {
-  model: string;
-  displayName: string;
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
-  output: number;
-  thinking: number;
-  weighted: number;
-  total: number;
-  calls: number;
-  sharePct: number;
-  cacheHitPct: number;
-  costUsd: number;
-  savedByCacheUsd: number;
+  model: string; displayName: string; input: number; cacheRead: number; cacheWrite: number; output: number; thinking: number;
+  weighted: number; total: number; calls: number; sharePct: number; cacheHitPct: number; costUsd: number; savedByCacheUsd: number;
 }
-
 export interface TokenDailyPoint {
-  date: string;
-  total: number;
-  weighted: number;
-  costUsd: number;
-  calls: number;
-  input: number;
-  cacheRead: number;
-  output: number;
+  date: string; total: number; weighted: number; costUsd: number; calls: number; input: number; cacheRead: number; output: number;
 }
-
 export interface TokenSlice {
-  date: string;
-  uid: string;
-  source: TokenSource;
-  model: string;
-  displayName: string;
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
-  output: number;
-  thinking: number;
-  total: number;
-  weighted: number;
-  calls: number;
-  costUsd: number;
-  savedByCacheUsd: number;
+  date: string; uid: string; source: TokenSource; model: string; displayName: string;
+  input: number; cacheRead: number; cacheWrite: number; output: number; thinking: number;
+  total: number; weighted: number; calls: number; costUsd: number; savedByCacheUsd: number;
 }
-
 export interface TokenLedgerSummary {
-  scannedAt: number;
-  scanElapsedMs: number;
-  todayKey: string;
-  totalCalls: number;
-  cacheHealthy: boolean;
-  totals: {
-    today: TokenPeriodBucket;
-    last7d: TokenPeriodBucket;
-    last30d: TokenPeriodBucket;
-    allTime: TokenPeriodBucket;
-  };
+  scannedAt: number; scanElapsedMs: number; todayKey: string; totalCalls: number; cacheHealthy: boolean;
+  totals: { today: TokenPeriodBucket; last7d: TokenPeriodBucket; last30d: TokenPeriodBucket; allTime: TokenPeriodBucket };
   perAccount: Record<string, AccountTokenSummary>;
   bySource: Record<TokenSource, { total: number; weighted: number; calls: number; costUsd: number }>;
-  models: TokenModelStat[];
-  daily30: TokenDailyPoint[];
-  slices: TokenSlice[];
+  models: TokenModelStat[]; daily30: TokenDailyPoint[]; slices: TokenSlice[];
 }
-
 export interface TokenLedgerOptions {
-  hostLogDirs?: string[];
-  cliProjectsDir?: string;
-  workbuddyDirs?: string[];
-  cacheFilePath?: string;
-  nowProvider?: () => number;
-  ttlMs?: number;
+  hostLogDirs?: string[]; cliProjectsDir?: string; workbuddyDirs?: string[];
+  cacheFilePath?: string; nowProvider?: () => number; ttlMs?: number;
 }
 
 interface ParsedTokenEvent {
-  date: string;
-  uid: string;
-  source: TokenSource;
-  model: string;
-  displayName: string;
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
-  output: number;
-  thinking: number;
-  total: number;
-  credits: number;
-  dedupKey: string;
+  date: string; uid: string; source: TokenSource; model: string; displayName: string;
+  input: number; cacheRead: number; cacheWrite: number; output: number; thinking: number;
+  total: number; credits: number; dedupKey: string;
 }
-
+interface IdeParseState {
+  firstUid: string;
+  currentUid: string;
+  lastModel: { id: string; name: string };
+  agentModels: Record<string, { id: string; name: string }>;
+  agentRequestIds: Record<string, string>;
+}
 interface CachedFileEntry {
   size: number;
   mtimeMs: number;
   source: TokenSource;
   events: ParsedTokenEvent[];
+  offset?: number;
+  headSig?: string;
+  lineCount?: number;
+  ideState?: IdeParseState;
 }
-
-interface PersistedLedgerCache {
-  version: number;
-  updatedAt: number;
-  files: Record<string, CachedFileEntry>;
-}
+interface PersistedLedgerCache { version: number; updatedAt: number; files: Record<string, CachedFileEntry>; }
 
 const DEFAULT_TTL_MS = 25_000;
+const HEAD_SIG_BYTES = 128;
 const SESSION_DIR_RE = /^\d{8}T\d{6}$/;
 const UID_PATTERNS = [/identity=\{"uid":"([0-9a-f-]{36})"/, /currentUid:\s*([0-9a-f-]{36})/];
 const MODEL_PREPARED_RE = /\[CraftInvokableAgent\]\s*\[([0-9a-f]+)\]\s*Model prepared:\s*(.+?)\s*\(([^)]+)\)/;
@@ -161,26 +81,35 @@ const ON_AGENT_END_RE = /\[AgentReporter\]\s*\[([0-9a-f]+)\]\s*onAgentEnd:.*?\br
 const USAGE_LINE_RE = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2}\.\d+).*?\[AgentReporter\]\s*\[([0-9a-f]+)\]\s*Agent execution successful with usage:\s*(\{.*\})\s*$/;
 const FALLBACK_RATES: TokenModelRates = { input: 0.5, cacheRead: 0.1, output: 2.0 };
 
+const MODEL_RATE_RULES: ReadonlyArray<readonly [(m: string) => boolean, TokenModelRates]> = [
+  [(m) => m.includes('opus'), { input: 5.0, cacheRead: 0.5, output: 25.0 }],
+  [(m) => m.includes('sonnet') || m.includes('claude-4') || m.includes('claude-3.7') || m.includes('claude-3-5'), { input: 3.0, cacheRead: 0.3, output: 15.0 }],
+  [(m) => m.includes('haiku'), { input: 1.0, cacheRead: 0.1, output: 5.0 }],
+  [(m) => m.includes('gemini') && m.includes('pro'), { input: 1.25, cacheRead: 0.125, output: 10.0 }],
+  [(m) => m.includes('gemini'), { input: 0.3, cacheRead: 0.03, output: 2.5 }],
+  [(m) => m.includes('gpt-5') || m.includes('codex'), { input: 1.25, cacheRead: 0.125, output: 10.0 }],
+  [(m) => m.includes('gpt-4.1') || /\bo[134](?:\b|-)/.test(m), { input: 2.0, cacheRead: 0.5, output: 8.0 }],
+  [(m) => m.includes('gpt-4o'), { input: 2.5, cacheRead: 1.25, output: 10.0 }],
+  [(m) => m.includes('deepseek'), { input: 0.28, cacheRead: 0.028, output: 0.42 }],
+  [(m) => m.includes('glm'), { input: 0.5, cacheRead: 0.1, output: 2.0 }],
+  [(m) => m.includes('kimi') || m.includes('moonshot'), { input: 0.6, cacheRead: 0.15, output: 2.5 }],
+  [(m) => m.includes('minimax'), { input: 0.3, cacheRead: 0.03, output: 1.2 }],
+  [(m) => m.includes('qwen'), { input: 0.4, cacheRead: 0.08, output: 1.6 }],
+  [(m) => m.includes('hunyuan') || /\bhy[34]\b|^hy-/.test(m), { input: 0.35, cacheRead: 0.07, output: 1.4 }]
+];
+
+const modelRateCache = new Map<string, TokenModelRates>();
+
 export function getModelRates(modelId: string): TokenModelRates {
-  const m = String(modelId || '').replace(/^(?:custom-local|custom):/i, '').trim().toLowerCase();
-  if (m.includes('opus')) return { input: 5.0, cacheRead: 0.5, output: 25.0 };
-  if (m.includes('sonnet') || m.includes('claude-4') || m.includes('claude-3.7') || m.includes('claude-3-5')) {
-    return { input: 3.0, cacheRead: 0.3, output: 15.0 };
-  }
-  if (m.includes('haiku')) return { input: 1.0, cacheRead: 0.1, output: 5.0 };
-  if (m.includes('gemini') && m.includes('pro')) return { input: 1.25, cacheRead: 0.125, output: 10.0 };
-  if (m.includes('gemini')) return { input: 0.3, cacheRead: 0.03, output: 2.5 };
-  if (m.includes('gpt-5') || m.includes('codex')) return { input: 1.25, cacheRead: 0.125, output: 10.0 };
-  if (m.includes('gpt-4.1')) return { input: 2.0, cacheRead: 0.5, output: 8.0 };
-  if (m.includes('gpt-4o')) return { input: 2.5, cacheRead: 1.25, output: 10.0 };
-  if (/\bo[134](?:\b|-)/.test(m)) return { input: 2.0, cacheRead: 0.5, output: 8.0 };
-  if (m.includes('deepseek')) return { input: 0.28, cacheRead: 0.028, output: 0.42 };
-  if (m.includes('glm')) return { input: 0.5, cacheRead: 0.1, output: 2.0 };
-  if (m.includes('kimi') || m.includes('moonshot')) return { input: 0.6, cacheRead: 0.15, output: 2.5 };
-  if (m.includes('minimax')) return { input: 0.3, cacheRead: 0.03, output: 1.2 };
-  if (m.includes('qwen')) return { input: 0.4, cacheRead: 0.08, output: 1.6 };
-  if (m.includes('hunyuan') || /\bhy[34]\b|^hy-/.test(m)) return { input: 0.35, cacheRead: 0.07, output: 1.4 };
-  return FALLBACK_RATES;
+  const key = String(modelId || '');
+  const hit = modelRateCache.get(key);
+  if (hit) return hit;
+  const m = key.replace(/^(?:custom-local|custom):/i, '').trim().toLowerCase();
+  let res = FALLBACK_RATES;
+  for (const [match, rates] of MODEL_RATE_RULES) if (match(m)) { res = rates; break; }
+  if (modelRateCache.size > 256) modelRateCache.clear();
+  modelRateCache.set(key, res);
+  return res;
 }
 
 export function computeWeightedTokens(input: number, cacheRead: number, output: number): number {
@@ -188,39 +117,21 @@ export function computeWeightedTokens(input: number, cacheRead: number, output: 
 }
 
 export function estimateModelCostUsd(
-  modelId: string,
-  input: number,
-  cacheRead: number,
-  cacheWrite: number,
-  output: number
+  modelId: string, input: number, cacheRead: number, cacheWrite: number, output: number
 ): { costUsd: number; savedByCacheUsd: number } {
   const r = getModelRates(modelId);
-  const writeRate = r.cacheWrite ?? r.input * 1.25;
   const costUsd = (
     Math.max(0, input) * r.input +
     Math.max(0, cacheRead) * r.cacheRead +
-    Math.max(0, cacheWrite) * writeRate +
+    Math.max(0, cacheWrite) * (r.cacheWrite ?? r.input * 1.25) +
     Math.max(0, output) * r.output
   ) / 1_000_000;
-  const savedByCacheUsd = (Math.max(0, cacheRead) * Math.max(0, r.input - r.cacheRead)) / 1_000_000;
-  return { costUsd, savedByCacheUsd };
+  return { costUsd, savedByCacheUsd: (Math.max(0, cacheRead) * Math.max(0, r.input - r.cacheRead)) / 1_000_000 };
 }
 
-function toNonNegInt(val: unknown): number {
-  const n = Number(val);
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
-}
-
-function normalizeCacheKey(filePath: string): string {
-  const resolved = path.resolve(filePath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function toUtc8Date(epochMs: number): string {
-  const d = new Date(epochMs + 8 * 3600_000);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
-}
+const toNonNegInt = (val: unknown): number => { const n = Number(val); return Number.isFinite(n) && n > 0 ? Math.round(n) : 0; };
+const toUtc8Date = (epochMs: number): string => new Date(epochMs + 8 * 3600_000).toISOString().slice(0, 10);
+const pct1 = (num: number, den: number): number => (den > 0 ? Math.round((num / den) * 1000) / 10 : 0);
 
 function recentUtc8Dates(nowMs: number, days: number): Set<string> {
   const out = new Set<string>();
@@ -229,9 +140,7 @@ function recentUtc8Dates(nowMs: number, days: number): Set<string> {
 }
 
 function parseTimestampMs(raw: unknown, fallbackMs: number): number {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return raw < 1e12 ? raw * 1000 : raw;
-  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw < 1e12 ? raw * 1000 : raw;
   if (typeof raw === 'string' && raw.trim()) {
     const asNum = Number(raw);
     if (Number.isFinite(asNum) && asNum > 0) return asNum < 1e12 ? asNum * 1000 : asNum;
@@ -242,57 +151,62 @@ function parseTimestampMs(raw: unknown, fallbackMs: number): number {
 }
 
 function safeStatFile(filePath: string): fs.Stats | null {
+  try { const st = fs.lstatSync(filePath); return !st.isSymbolicLink() && st.isFile() ? st : null; }
+  catch { return null; }
+}
+const safeReaddirNames = (dirPath: string): string[] => { try { return fs.readdirSync(dirPath); } catch { return []; } };
+const isRealDir = (dirPath: string): boolean => { try { const st = fs.lstatSync(dirPath); return !st.isSymbolicLink() && st.isDirectory(); } catch { return false; } };
+
+function readRangeSync(filePath: string, offset: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const fd = fs.openSync(filePath, 'r');
   try {
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile()) return null;
-    return st;
-  } catch {
-    return null;
+    const buf = Buffer.allocUnsafe(length);
+    let total = 0;
+    while (total < length) {
+      const n = fs.readSync(fd, buf, total, length - total, offset + total);
+      if (n <= 0) break;
+      total += n;
+    }
+    return total === length ? buf : buf.subarray(0, total);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
-function safeReaddirNames(dirPath: string): string[] {
-  try {
-    return fs.readdirSync(dirPath);
-  } catch {
-    return [];
-  }
+const computeHeadSig = (buf: Buffer): string =>
+  crypto.createHash('sha1').update(buf.subarray(0, Math.min(buf.length, HEAD_SIG_BYTES))).digest('hex');
+
+function readFileHeadSig(filePath: string, size: number): string {
+  try { return computeHeadSig(readRangeSync(filePath, 0, Math.min(size, HEAD_SIG_BYTES))); }
+  catch { return ''; }
 }
 
-function isRealDir(dirPath: string): boolean {
-  try {
-    const st = fs.lstatSync(dirPath);
-    return !st.isSymbolicLink() && st.isDirectory();
-  } catch {
-    return false;
+const IDE_FAST_RE = /identity=\{"uid":"|currentUid:|Model prepared:|ModelProvider initialized|max_tokens resolved:|onAgentEnd:|Agent execution successful with usage:/g;
+const JSONL_FAST_RE = /"usage"|"rawUsage"/g;
+
+function countNewlines(text: string, from: number, to: number): number {
+  let count = 0;
+  let idx = text.indexOf('\n', from);
+  while (idx !== -1 && idx < to) {
+    count++;
+    idx = text.indexOf('\n', idx + 1);
   }
+  return count;
 }
 
 function emptyBucket(): TokenPeriodBucket {
-  return {
-    input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0,
-    weighted: 0, total: 0, calls: 0, cacheHitPct: 0, costUsd: 0, savedByCacheUsd: 0, credits: 0
-  };
+  return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0, weighted: 0, total: 0, calls: 0, cacheHitPct: 0, costUsd: 0, savedByCacheUsd: 0, credits: 0 };
 }
 
-function addToBucket(b: TokenPeriodBucket, ev: ParsedTokenEvent, weighted: number, costUsd: number, savedByCacheUsd: number): void {
-  b.input += ev.input;
-  b.cacheRead += ev.cacheRead;
-  b.cacheWrite += ev.cacheWrite;
-  b.output += ev.output;
-  b.thinking += ev.thinking;
-  b.weighted += weighted;
-  b.total += ev.total;
-  b.calls += 1;
-  b.costUsd += costUsd;
-  b.savedByCacheUsd += savedByCacheUsd;
-  b.credits += ev.credits;
-}
-
-function finalizeBucket(b: TokenPeriodBucket): TokenPeriodBucket {
-  const denom = b.input + b.cacheRead;
-  b.cacheHitPct = denom > 0 ? Math.round((b.cacheRead / denom) * 1000) / 10 : 0;
-  return b;
+function addMetrics(
+  t: { input: number; cacheRead: number; cacheWrite: number; output: number; thinking: number; weighted: number; total: number; calls: number; costUsd: number; savedByCacheUsd: number; credits?: number },
+  ev: ParsedTokenEvent, weighted: number, costUsd: number, savedByCacheUsd: number
+): void {
+  t.input += ev.input; t.cacheRead += ev.cacheRead; t.cacheWrite += ev.cacheWrite;
+  t.output += ev.output; t.thinking += ev.thinking; t.weighted += weighted;
+  t.total += ev.total; t.calls += 1; t.costUsd += costUsd; t.savedByCacheUsd += savedByCacheUsd;
+  if (typeof t.credits === 'number') t.credits += ev.credits;
 }
 
 function collectIdeLogFiles(hostLogDirs: string[]): string[] {
@@ -332,60 +246,54 @@ function collectJsonlFiles(roots: Array<{ dir: string; source: TokenSource }>): 
         if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) walk(full, source, depth + 1);
         else if (st.isFile() && name.toLowerCase().endsWith('.jsonl')) out.push({ file: full, source });
-      } catch {
-        // skip unreadable entry
-      }
+      } catch { /* skip unreadable */ }
     }
   };
   for (const { dir, source } of roots) walk(dir, source, 0);
   return out;
 }
 
-function parseIdeLogFile(filePath: string): ParsedTokenEvent[] {
-  let content = '';
-  try { content = fs.readFileSync(filePath, 'utf8'); } catch { return []; }
+function defaultIdeState(): IdeParseState {
+  return { firstUid: '', currentUid: '', lastModel: { id: 'unknown', name: 'unknown' }, agentModels: {}, agentRequestIds: {} };
+}
 
-  const lines = content.split(/\r?\n/);
+function parseIdeChunk(text: string, state: IdeParseState): ParsedTokenEvent[] {
   const events: ParsedTokenEvent[] = [];
-  let firstUid = '';
-  let currentUid = '';
-  let lastModel = { id: 'unknown', name: 'unknown' };
-  const agentModels = new Map<string, { id: string; name: string }>();
-  const agentRequestIds = new Map<string, string>();
+  IDE_FAST_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = IDE_FAST_RE.exec(text)) !== null) {
+    const lineStart = text.lastIndexOf('\n', m.index) + 1;
+    const nl = text.indexOf('\n', m.index);
+    const lineEnd = nl === -1 ? text.length : (nl > lineStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
+    IDE_FAST_RE.lastIndex = nl === -1 ? text.length : nl + 1;
+    const line = text.slice(lineStart, lineEnd);
 
-  for (const line of lines) {
-    if (!line) continue;
-    for (const re of UID_PATTERNS) {
-      const um = re.exec(line);
-      if (um) {
-        currentUid = um[1];
-        if (!firstUid) firstUid = um[1];
-        break;
+    if (line.includes('uid') || line.includes('Uid')) {
+      for (const re of UID_PATTERNS) {
+        const um = re.exec(line);
+        if (um) { state.currentUid = um[1]; if (!state.firstUid) state.firstUid = um[1]; break; }
       }
     }
-    const prep = MODEL_PREPARED_RE.exec(line);
-    if (prep) {
-      const info = { id: prep[3].trim(), name: prep[2].trim() || prep[3].trim() };
-      agentModels.set(prep[1], info);
-      lastModel = info;
-      continue;
+    if (line.includes('Model prepared:')) {
+      const prep = MODEL_PREPARED_RE.exec(line);
+      if (prep) {
+        const info = { id: prep[3].trim(), name: prep[2].trim() || prep[3].trim() };
+        state.agentModels[prep[1]] = info;
+        state.lastModel = info;
+        continue;
+      }
     }
-    const init = MODEL_INIT_RE.exec(line);
-    if (init) {
-      const id = init[1].trim();
-      lastModel = { id, name: (init[2] || '').trim() || id };
-      continue;
+    if (line.includes('ModelProvider initialized')) {
+      const init = MODEL_INIT_RE.exec(line);
+      if (init) { const id = init[1].trim(); state.lastModel = { id, name: (init[2] || '').trim() || id }; continue; }
     }
-    const maxTok = MODEL_MAX_TOKENS_RE.exec(line);
-    if (maxTok) {
-      const id = maxTok[1].trim();
-      lastModel = { id, name: lastModel.id === id ? lastModel.name : id };
-      continue;
+    if (line.includes('max_tokens resolved:')) {
+      const maxTok = MODEL_MAX_TOKENS_RE.exec(line);
+      if (maxTok) { const id = maxTok[1].trim(); state.lastModel = { id, name: state.lastModel.id === id ? state.lastModel.name : id }; continue; }
     }
-    const endM = ON_AGENT_END_RE.exec(line);
-    if (endM) {
-      agentRequestIds.set(endM[1], endM[2].trim());
-      continue;
+    if (line.includes('onAgentEnd:')) {
+      const endM = ON_AGENT_END_RE.exec(line);
+      if (endM) { state.agentRequestIds[endM[1]] = endM[2].trim(); continue; }
     }
     if (!line.includes('Agent execution successful with usage:')) continue;
     const um = USAGE_LINE_RE.exec(line);
@@ -408,45 +316,35 @@ function parseIdeLogFile(filePath: string): ParsedTokenEvent[] {
     if (total <= 0) continue;
 
     const creditsNum = Number(usage.credit);
-    const credits = Number.isFinite(creditsNum) && creditsNum > 0 ? creditsNum : 0;
-    const modelInfo = agentModels.get(agentId) || lastModel;
-    const reqId = agentRequestIds.get(agentId) || '';
-    if (reqId) agentRequestIds.delete(agentId);
+    const modelInfo = state.agentModels[agentId] || state.lastModel;
+    const reqId = state.agentRequestIds[agentId] || '';
+    if (reqId) delete state.agentRequestIds[agentId];
 
     events.push({
-      date: um[1],
-      uid: currentUid,
-      source: 'ide',
-      model: modelInfo.id,
-      displayName: modelInfo.name,
-      input,
-      cacheRead,
-      cacheWrite,
-      output,
-      thinking,
-      total,
-      credits,
+      date: um[1], uid: state.currentUid, source: 'ide', model: modelInfo.id, displayName: modelInfo.name,
+      input, cacheRead, cacheWrite, output, thinking, total,
+      credits: Number.isFinite(creditsNum) && creditsNum > 0 ? creditsNum : 0,
       dedupKey: reqId ? `ide:${reqId}` : `ide:${um[1]}|${um[2]}|${agentId}|${total}`
     });
-  }
-
-  for (const ev of events) {
-    if (!ev.uid) ev.uid = firstUid || 'unattributed';
   }
   return events;
 }
 
-function parseJsonlFile(filePath: string, source: TokenSource, fallbackMtimeMs: number): ParsedTokenEvent[] {
-  let content = '';
-  try { content = fs.readFileSync(filePath, 'utf8'); } catch { return []; }
-
-  const lines = content.split(/\r?\n/);
-  const normPath = normalizeCacheKey(filePath);
+function parseJsonlChunk(
+  text: string, normPath: string, source: TokenSource, fallbackMtimeMs: number, startLine: number
+): { events: ParsedTokenEvent[]; nextLine: number } {
   const events: ParsedTokenEvent[] = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line || (!line.includes('"usage"') && !line.includes('"rawUsage"'))) continue;
+  if (!text.length) return { events, nextLine: startLine };
+  let countedPos = 0;
+  let lineAtPos = startLine;
+  JSONL_FAST_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = JSONL_FAST_RE.exec(text)) !== null) {
+    const lineStart = text.lastIndexOf('\n', m.index) + 1;
+    const nl = text.indexOf('\n', m.index);
+    const lineEnd = nl === -1 ? text.length : (nl > lineStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
+    JSONL_FAST_RE.lastIndex = nl === -1 ? text.length : nl + 1;
+    const line = text.slice(lineStart, lineEnd);
 
     let obj: any;
     try { obj = JSON.parse(line); } catch { continue; }
@@ -455,56 +353,125 @@ function parseJsonlFile(filePath: string, source: TokenSource, fallbackMtimeMs: 
     const u = obj.message?.usage || obj.providerData?.rawUsage || obj.providerData?.usage || obj.usage;
     if (!u || typeof u !== 'object') continue;
 
-    const cacheRead = toNonNegInt(
-      u.cacheTokens ?? u.cache_read_input_tokens ?? u.cacheReadInputTokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens
-    );
-    const cacheWrite = toNonNegInt(
-      u.cachedWriteTokens ?? u.cache_creation_input_tokens ?? u.cacheCreationInputTokens
-    );
+    const cacheRead = toNonNegInt(u.cacheTokens ?? u.cache_read_input_tokens ?? u.cacheReadInputTokens ?? u.cached_tokens ?? u.prompt_tokens_details?.cached_tokens);
+    const cacheWrite = toNonNegInt(u.cachedWriteTokens ?? u.cache_creation_input_tokens ?? u.cacheCreationInputTokens);
     const rawInput = toNonNegInt(u.inputTokens ?? u.input_tokens ?? u.prompt_tokens);
     const output = toNonNegInt(u.outputTokens ?? u.output_tokens ?? u.completion_tokens);
     const thinking = toNonNegInt(u.thinkingTokens ?? u.reasoningTokens ?? u.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens);
     const reportedTotal = toNonNegInt(u.totalTokens ?? u.total_tokens);
 
     let input: number;
-    if (u.cachedMissTokens !== undefined && u.cachedMissTokens !== null) {
-      input = toNonNegInt(u.cachedMissTokens);
-    } else if (u.cacheMissTokens !== undefined && u.cacheMissTokens !== null) {
-      input = toNonNegInt(u.cacheMissTokens);
-    } else if (reportedTotal > 0 && rawInput + output === reportedTotal && rawInput >= cacheRead + cacheWrite) {
-      input = rawInput - cacheRead - cacheWrite;
-    } else {
-      input = rawInput;
-    }
+    if (u.cachedMissTokens !== undefined && u.cachedMissTokens !== null) input = toNonNegInt(u.cachedMissTokens);
+    else if (u.cacheMissTokens !== undefined && u.cacheMissTokens !== null) input = toNonNegInt(u.cacheMissTokens);
+    else if (reportedTotal > 0 && rawInput + output === reportedTotal && rawInput >= cacheRead + cacheWrite) input = rawInput - cacheRead - cacheWrite;
+    else input = rawInput;
 
     const total = reportedTotal || (input + cacheRead + cacheWrite + output);
     if (total <= 0) continue;
 
-    const model = String(
-      obj.providerData?.model || obj.providerData?.requestModelId || obj.model || obj.message?.model || 'unknown'
-    ).trim() || 'unknown';
+    const model = String(obj.providerData?.model || obj.providerData?.requestModelId || obj.model || obj.message?.model || 'unknown').trim() || 'unknown';
     const tsMs = parseTimestampMs(obj.timestamp ?? obj.createdAt ?? obj.time, fallbackMtimeMs);
-    const msgId = String(
-      obj.providerData?.messageId || obj.providerData?.traceId || obj.message?.id || obj.requestId || obj.id || ''
-    ).trim();
+    const msgId = String(obj.providerData?.messageId || obj.providerData?.traceId || obj.message?.id || obj.requestId || obj.id || '').trim();
+
+    let dedupKey: string;
+    if (msgId) {
+      dedupKey = `${source}:${msgId}`;
+    } else {
+      lineAtPos += countNewlines(text, countedPos, lineStart);
+      countedPos = lineStart;
+      dedupKey = `${source}:${normPath}:${lineAtPos}`;
+    }
 
     events.push({
-      date: toUtc8Date(tsMs),
-      uid: 'unattributed',
-      source,
-      model,
-      displayName: model,
-      input,
-      cacheRead,
-      cacheWrite,
-      output,
-      thinking,
-      total,
-      credits: 0,
-      dedupKey: msgId ? `${source}:${msgId}` : `${source}:${normPath}:${i}`
+      date: toUtc8Date(tsMs), uid: 'unattributed', source, model, displayName: model,
+      input, cacheRead, cacheWrite, output, thinking, total, credits: 0, dedupKey
     });
   }
-  return events;
+  const nextLine = lineAtPos + countNewlines(text, countedPos, text.length - 1) + 1;
+  return { events, nextLine };
+}
+
+function scanFileWithIncrementalCache(
+  filePath: string, key: string, source: TokenSource, st: fs.Stats, cached: CachedFileEntry | undefined
+): { entry: CachedFileEntry; dirty: boolean } {
+  const sigMtime = Math.floor(st.mtimeMs);
+  if (cached && cached.size === st.size && cached.mtimeMs === sigMtime && cached.source === source) {
+    return { entry: cached, dirty: false };
+  }
+
+  // 增量快速路径：文件严格追加且头部指纹未变（防日志轮转复用旧偏移）
+  const canAppend = Boolean(
+    cached && cached.source === source && cached.headSig &&
+    typeof cached.offset === 'number' && cached.offset > 0 && st.size > cached.offset &&
+    (source !== 'ide' || cached.ideState) &&
+    readFileHeadSig(filePath, st.size) === cached.headSig
+  );
+  if (canAppend && cached) {
+    try {
+      const deltaBuf = readRangeSync(filePath, cached.offset!, st.size - cached.offset!);
+      // 若原文件末尾不带换行且本次追加不是以 \n 开头，回落全扫避免拼接半行出错
+      const cleanBoundary = cached.offset === cached.size && (deltaBuf.length === 0 || deltaBuf[0] === 0x0a || cached.offset === st.size);
+      const isNewlineTerminatedPrev = Boolean((cached as any).endedWithNl);
+      if (isNewlineTerminatedPrev || cleanBoundary) {
+        const deltaText = deltaBuf.toString('utf8');
+        if (source === 'ide') {
+          const state: IdeParseState = {
+            firstUid: cached.ideState!.firstUid,
+            currentUid: cached.ideState!.currentUid,
+            lastModel: { ...cached.ideState!.lastModel },
+            agentModels: { ...cached.ideState!.agentModels },
+            agentRequestIds: { ...cached.ideState!.agentRequestIds }
+          };
+          const hadFirstUid = Boolean(state.firstUid);
+          const added = parseIdeChunk(deltaText, state);
+          const merged = cached.events.concat(added);
+          if (!hadFirstUid && state.firstUid) {
+            for (const ev of merged) if (!ev.uid || ev.uid === 'unattributed') ev.uid = state.firstUid;
+          } else {
+            for (const ev of added) if (!ev.uid) ev.uid = state.firstUid || 'unattributed';
+          }
+          const entry: CachedFileEntry & { endedWithNl?: boolean } = {
+            size: st.size, mtimeMs: sigMtime, source, events: merged,
+            offset: st.size, headSig: cached.headSig, ideState: state,
+            endedWithNl: deltaBuf.length > 0 ? deltaBuf[deltaBuf.length - 1] === 0x0a : isNewlineTerminatedPrev
+          };
+          return { entry, dirty: true };
+        }
+        const parsed = parseJsonlChunk(deltaText, key, source, st.mtimeMs, cached.lineCount || 0);
+        const entry: CachedFileEntry & { endedWithNl?: boolean } = {
+          size: st.size, mtimeMs: sigMtime, source, events: cached.events.concat(parsed.events),
+          offset: st.size, headSig: cached.headSig, lineCount: parsed.nextLine,
+          endedWithNl: deltaBuf.length > 0 ? deltaBuf[deltaBuf.length - 1] === 0x0a : isNewlineTerminatedPrev
+        };
+        return { entry, dirty: true };
+      }
+    } catch { /* 回退全量扫描 */ }
+  }
+
+  // 全量扫描路径
+  let rawBuf: Buffer;
+  try { rawBuf = fs.readFileSync(filePath); }
+  catch { return { entry: { size: st.size, mtimeMs: sigMtime, source, events: [] }, dirty: true }; }
+
+  const headSig = computeHeadSig(rawBuf);
+  const endedWithNl = rawBuf.length > 0 && rawBuf[rawBuf.length - 1] === 0x0a;
+  const text = rawBuf.toString('utf8');
+
+  if (source === 'ide') {
+    const state = defaultIdeState();
+    const events = parseIdeChunk(text, state);
+    for (const ev of events) if (!ev.uid) ev.uid = state.firstUid || 'unattributed';
+    const entry: CachedFileEntry & { endedWithNl?: boolean } = {
+      size: st.size, mtimeMs: sigMtime, source, events, offset: rawBuf.length, headSig, ideState: state, endedWithNl
+    };
+    return { entry, dirty: true };
+  }
+
+  const parsed = parseJsonlChunk(text, key, source, st.mtimeMs, 0);
+  const entry: CachedFileEntry & { endedWithNl?: boolean } = {
+    size: st.size, mtimeMs: sigMtime, source, events: parsed.events, offset: rawBuf.length, headSig, lineCount: parsed.nextLine, endedWithNl
+  };
+  return { entry, dirty: true };
 }
 
 function isValidPersistedCache(data: unknown): data is PersistedLedgerCache {
@@ -530,51 +497,29 @@ export class TokenLedger {
     this.ttlMs = Math.max(1000, options.ttlMs ?? DEFAULT_TTL_MS);
   }
 
-  public getCachedSummary(): TokenLedgerSummary | null {
-    return this.lastSummary;
-  }
-
-  public invalidate(): void {
-    this.lastSummaryAt = 0;
-  }
-
-  public dispose(): void {
-    this.disposed = true;
-    this.inFlight = null;
-  }
+  public getCachedSummary(): TokenLedgerSummary | null { return this.lastSummary; }
+  public invalidate(): void { this.lastSummaryAt = 0; }
+  public dispose(): void { this.disposed = true; this.inFlight = null; }
 
   public async getSummary(forceRescan: boolean = false): Promise<TokenLedgerSummary> {
     const now = this.nowMs();
-    if (!forceRescan && this.lastSummary && now - this.lastSummaryAt < this.ttlMs) {
-      return this.lastSummary;
-    }
+    if (!forceRescan && this.lastSummary && now - this.lastSummaryAt < this.ttlMs) return this.lastSummary;
     if (this.inFlight) return this.inFlight;
-    this.inFlight = this.scanAndAggregate().finally(() => {
-      this.inFlight = null;
-    });
+    this.inFlight = this.scanAndAggregate().finally(() => { this.inFlight = null; });
     return this.inFlight;
   }
 
-  private nowMs(): number {
-    return this.options.nowProvider ? this.options.nowProvider() : Date.now();
-  }
+  private nowMs(): number { return this.options.nowProvider ? this.options.nowProvider() : Date.now(); }
 
-  private resolveScanRoots(): {
-    hostLogDirs: string[];
-    jsonlRoots: Array<{ dir: string; source: TokenSource }>;
-  } {
+  private resolveScanRoots() {
     const home = os.homedir();
     const hostLogDirs = this.options.hostLogDirs ?? resolveHostDataDirs().map((d) => path.join(d, 'logs'));
     const cliDir = this.options.cliProjectsDir ?? path.join(home, '.codebuddy', 'projects');
-    const wbDirs = this.options.workbuddyDirs ?? [
-      path.join(home, '.workbuddy', 'projects'),
-      path.join(home, '.workbuddy-ai', 'projects')
-    ];
-    const jsonlRoots: Array<{ dir: string; source: TokenSource }> = [
-      { dir: cliDir, source: 'cli' },
-      ...wbDirs.map((dir) => ({ dir, source: 'workbuddy' as const }))
-    ];
-    return { hostLogDirs, jsonlRoots };
+    const wbDirs = this.options.workbuddyDirs ?? [path.join(home, '.workbuddy', 'projects'), path.join(home, '.workbuddy-ai', 'projects')];
+    return {
+      hostLogDirs,
+      jsonlRoots: [{ dir: cliDir, source: 'cli' as const }, ...wbDirs.map((dir) => ({ dir, source: 'workbuddy' as const }))]
+    };
   }
 
   private ensureCacheLoaded(): Record<string, CachedFileEntry> {
@@ -587,8 +532,7 @@ export class TokenLedger {
       this.cacheHealthy = true;
       this.fileCache = { ...res.data.files };
     } else {
-      const msg = res.status === 'error' ? res.error.message : '缓存结构无效';
-      console.warn(`[BuddyRelay][TokenLedger] 缓存读取异常，已启用损坏拒写保护: ${msg}`);
+      console.warn(`[BuddyRelay][TokenLedger] 缓存读取异常，已启用损坏拒写保护: ${res.status === 'error' ? res.error.message : '缓存结构无效'}`);
       this.cacheHealthy = false;
       this.fileCache = {};
     }
@@ -600,7 +544,6 @@ export class TokenLedger {
     const now = this.nowMs();
     const cache = this.ensureCacheLoaded();
     const { hostLogDirs, jsonlRoots } = this.resolveScanRoots();
-
     const targets: Array<{ file: string; source: TokenSource }> = [
       ...collectIdeLogFiles(hostLogDirs).map((file) => ({ file, source: 'ide' as const })),
       ...collectJsonlFiles(jsonlRoots)
@@ -614,42 +557,21 @@ export class TokenLedger {
       if (this.disposed) break;
       const st = safeStatFile(target.file);
       if (!st) continue;
-
       const key = normalizeCacheKey(target.file);
       activeKeys.add(key);
-      const sigMtime = Math.floor(st.mtimeMs);
-      const cached = cache[key];
-
-      let events: ParsedTokenEvent[];
-      if (cached && cached.size === st.size && cached.mtimeMs === sigMtime && cached.source === target.source) {
-        events = cached.events;
-      } else {
-        events = target.source === 'ide'
-          ? parseIdeLogFile(target.file)
-          : parseJsonlFile(target.file, target.source, st.mtimeMs);
-        cache[key] = { size: st.size, mtimeMs: sigMtime, source: target.source, events };
-        dirty = true;
-      }
-
-      for (const ev of events) {
+      const res = scanFileWithIncrementalCache(target.file, key, target.source, st, cache[key]);
+      if (res.dirty) { cache[key] = res.entry; dirty = true; }
+      for (const ev of res.entry.events) {
         const prev = byDedup.get(ev.dedupKey);
         if (!prev || ev.total >= prev.total) byDedup.set(ev.dedupKey, ev);
       }
     }
 
-    for (const k of Object.keys(cache)) {
-      if (!activeKeys.has(k)) {
-        delete cache[k];
-        dirty = true;
-      }
-    }
+    for (const k of Object.keys(cache)) if (!activeKeys.has(k)) { delete cache[k]; dirty = true; }
 
     if (dirty && this.cacheHealthy && !this.disposed) {
       try {
-        const payload: PersistedLedgerCache = { version: 1, updatedAt: now, files: cache };
-        withFileLockSync(this.cacheFilePath, () => {
-          atomicWriteJsonSync(this.cacheFilePath, payload, 0);
-        });
+        withFileLockSync(this.cacheFilePath, () => atomicWriteJsonSync(this.cacheFilePath, { version: 1, updatedAt: now, files: cache }, 0, false));
       } catch (err: any) {
         console.warn('[BuddyRelay][TokenLedger] 缓存写入失败:', err?.message || err);
       }
@@ -670,13 +592,11 @@ export class TokenLedger {
     const bucket7d = emptyBucket();
     const bucket30d = emptyBucket();
     const allBucket = emptyBucket();
-
     const bySource: TokenLedgerSummary['bySource'] = {
       ide: { total: 0, weighted: 0, calls: 0, costUsd: 0 },
       cli: { total: 0, weighted: 0, calls: 0, costUsd: 0 },
       workbuddy: { total: 0, weighted: 0, calls: 0, costUsd: 0 }
     };
-
     const accTotals = new Map<string, { acc: AccountTokenSummary; todayIn: number; todayCache: number }>();
     const modelMap = new Map<string, TokenModelStat>();
     const dailyMap = new Map<string, TokenDailyPoint>();
@@ -686,137 +606,70 @@ export class TokenLedger {
       const weighted = computeWeightedTokens(ev.input, ev.cacheRead, ev.output);
       const { costUsd, savedByCacheUsd } = estimateModelCostUsd(ev.model, ev.input, ev.cacheRead, ev.cacheWrite, ev.output);
 
-      addToBucket(allBucket, ev, weighted, costUsd, savedByCacheUsd);
-      if (set30d.has(ev.date)) addToBucket(bucket30d, ev, weighted, costUsd, savedByCacheUsd);
-      if (set7d.has(ev.date)) addToBucket(bucket7d, ev, weighted, costUsd, savedByCacheUsd);
-      if (ev.date === todayKey) addToBucket(todayBucket, ev, weighted, costUsd, savedByCacheUsd);
+      addMetrics(allBucket, ev, weighted, costUsd, savedByCacheUsd);
+      if (set30d.has(ev.date)) addMetrics(bucket30d, ev, weighted, costUsd, savedByCacheUsd);
+      if (set7d.has(ev.date)) addMetrics(bucket7d, ev, weighted, costUsd, savedByCacheUsd);
+      if (ev.date === todayKey) addMetrics(todayBucket, ev, weighted, costUsd, savedByCacheUsd);
 
       const src = bySource[ev.source];
-      src.total += ev.total;
-      src.weighted += weighted;
-      src.calls += 1;
-      src.costUsd += costUsd;
+      src.total += ev.total; src.weighted += weighted; src.calls += 1; src.costUsd += costUsd;
 
       if (ev.uid && ev.uid !== 'unattributed') {
         let entry = accTotals.get(ev.uid);
         if (!entry) {
           entry = {
-            acc: {
-              uid: ev.uid, todayTokens: 0, todayWeighted: 0, todayCostUsd: 0, todayCalls: 0, todayCacheHitPct: 0,
-              totalTokens: 0, totalWeighted: 0, totalCostUsd: 0, totalCalls: 0
-            },
+            acc: { uid: ev.uid, todayTokens: 0, todayWeighted: 0, todayCostUsd: 0, todayCalls: 0, todayCacheHitPct: 0, totalTokens: 0, totalWeighted: 0, totalCostUsd: 0, totalCalls: 0 },
             todayIn: 0, todayCache: 0
           };
           accTotals.set(ev.uid, entry);
         }
-        entry.acc.totalTokens += ev.total;
-        entry.acc.totalWeighted += weighted;
-        entry.acc.totalCostUsd += costUsd;
-        entry.acc.totalCalls += 1;
+        entry.acc.totalTokens += ev.total; entry.acc.totalWeighted += weighted; entry.acc.totalCostUsd += costUsd; entry.acc.totalCalls += 1;
         if (ev.date === todayKey) {
-          entry.acc.todayTokens += ev.total;
-          entry.acc.todayWeighted += weighted;
-          entry.acc.todayCostUsd += costUsd;
-          entry.acc.todayCalls += 1;
-          entry.todayIn += ev.input;
-          entry.todayCache += ev.cacheRead;
+          entry.acc.todayTokens += ev.total; entry.acc.todayWeighted += weighted; entry.acc.todayCostUsd += costUsd; entry.acc.todayCalls += 1;
+          entry.todayIn += ev.input; entry.todayCache += ev.cacheRead;
         }
       }
 
       let ms = modelMap.get(ev.model);
       if (!ms) {
-        ms = {
-          model: ev.model, displayName: ev.displayName,
-          input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0,
-          weighted: 0, total: 0, calls: 0, sharePct: 0, cacheHitPct: 0, costUsd: 0, savedByCacheUsd: 0
-        };
+        ms = { model: ev.model, displayName: ev.displayName, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0, weighted: 0, total: 0, calls: 0, sharePct: 0, cacheHitPct: 0, costUsd: 0, savedByCacheUsd: 0 };
         modelMap.set(ev.model, ms);
       }
-      ms.input += ev.input;
-      ms.cacheRead += ev.cacheRead;
-      ms.cacheWrite += ev.cacheWrite;
-      ms.output += ev.output;
-      ms.thinking += ev.thinking;
-      ms.weighted += weighted;
-      ms.total += ev.total;
-      ms.calls += 1;
-      ms.costUsd += costUsd;
-      ms.savedByCacheUsd += savedByCacheUsd;
+      addMetrics(ms, ev, weighted, costUsd, savedByCacheUsd);
 
       if (set30d.has(ev.date)) {
         let dp = dailyMap.get(ev.date);
-        if (!dp) {
-          dp = { date: ev.date, total: 0, weighted: 0, costUsd: 0, calls: 0, input: 0, cacheRead: 0, output: 0 };
-          dailyMap.set(ev.date, dp);
-        }
-        dp.total += ev.total;
-        dp.weighted += weighted;
-        dp.costUsd += costUsd;
-        dp.calls += 1;
-        dp.input += ev.input;
-        dp.cacheRead += ev.cacheRead;
-        dp.output += ev.output;
+        if (!dp) { dp = { date: ev.date, total: 0, weighted: 0, costUsd: 0, calls: 0, input: 0, cacheRead: 0, output: 0 }; dailyMap.set(ev.date, dp); }
+        dp.total += ev.total; dp.weighted += weighted; dp.costUsd += costUsd; dp.calls += 1;
+        dp.input += ev.input; dp.cacheRead += ev.cacheRead; dp.output += ev.output;
       }
 
       const sk = `${ev.date}|${ev.uid}|${ev.source}|${ev.model}`;
       let sl = sliceMap.get(sk);
       if (!sl) {
-        sl = {
-          date: ev.date, uid: ev.uid, source: ev.source, model: ev.model, displayName: ev.displayName,
-          input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0,
-          total: 0, weighted: 0, calls: 0, costUsd: 0, savedByCacheUsd: 0
-        };
+        sl = { date: ev.date, uid: ev.uid, source: ev.source, model: ev.model, displayName: ev.displayName, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, thinking: 0, total: 0, weighted: 0, calls: 0, costUsd: 0, savedByCacheUsd: 0 };
         sliceMap.set(sk, sl);
       }
-      sl.input += ev.input;
-      sl.cacheRead += ev.cacheRead;
-      sl.cacheWrite += ev.cacheWrite;
-      sl.output += ev.output;
-      sl.thinking += ev.thinking;
-      sl.total += ev.total;
-      sl.weighted += weighted;
-      sl.calls += 1;
-      sl.costUsd += costUsd;
-      sl.savedByCacheUsd += savedByCacheUsd;
+      addMetrics(sl, ev, weighted, costUsd, savedByCacheUsd);
     }
 
     const perAccount: Record<string, AccountTokenSummary> = {};
     for (const [uid, entry] of accTotals) {
-      const denom = entry.todayIn + entry.todayCache;
-      entry.acc.todayCacheHitPct = denom > 0 ? Math.round((entry.todayCache / denom) * 1000) / 10 : 0;
+      entry.acc.todayCacheHitPct = pct1(entry.todayCache, entry.todayIn + entry.todayCache);
       perAccount[uid] = entry.acc;
     }
 
+    const finalize = (b: TokenPeriodBucket): TokenPeriodBucket => ({ ...b, cacheHitPct: pct1(b.cacheRead, b.input + b.cacheRead) });
     const models = Array.from(modelMap.values())
-      .map((m) => {
-        const denom = m.input + m.cacheRead;
-        m.cacheHitPct = denom > 0 ? Math.round((m.cacheRead / denom) * 1000) / 10 : 0;
-        m.sharePct = allBucket.total > 0 ? Math.round((m.total / allBucket.total) * 1000) / 10 : 0;
-        return m;
-      })
+      .map((m) => ({ ...m, cacheHitPct: pct1(m.cacheRead, m.input + m.cacheRead), sharePct: pct1(m.total, allBucket.total) }))
       .sort((a, b) => b.total - a.total);
 
-    const daily30 = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
-    const slices = Array.from(sliceMap.values()).sort((a, b) => b.date.localeCompare(a.date));
-
     return {
-      scannedAt: now,
-      scanElapsedMs,
-      todayKey,
-      totalCalls: events.length,
-      cacheHealthy: this.cacheHealthy,
-      totals: {
-        today: finalizeBucket(todayBucket),
-        last7d: finalizeBucket(bucket7d),
-        last30d: finalizeBucket(bucket30d),
-        allTime: finalizeBucket(allBucket)
-      },
-      perAccount,
-      bySource,
-      models,
-      daily30,
-      slices
+      scannedAt: now, scanElapsedMs, todayKey, totalCalls: events.length, cacheHealthy: this.cacheHealthy,
+      totals: { today: finalize(todayBucket), last7d: finalize(bucket7d), last30d: finalize(bucket30d), allTime: finalize(allBucket) },
+      perAccount, bySource, models,
+      daily30: Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+      slices: Array.from(sliceMap.values()).sort((a, b) => b.date.localeCompare(a.date))
     };
   }
 }
-

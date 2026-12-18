@@ -29,10 +29,7 @@
                     <span class="summary-stat-pct" id="summaryDailyPct">0%</span>
                   </div>
                   <div class="summary-bar"><div class="summary-bar-fill" id="summaryDailyBar" style="width:0%"></div></div>
-                  <div class="summary-stat-footer">
-                    <span class="summary-stat-num" id="summaryDailyNum">0</span>
-                    <span class="summary-stat-max" id="summaryDailyMax">/ 0</span>
-                  </div>
+                  <div class="summary-stat-footer"><span class="summary-stat-num" id="summaryDailyNum">0</span><span class="summary-stat-max" id="summaryDailyMax">/ 0</span></div>
                 </div>
                 <div class="summary-stat" id="summaryWeeklyStat" title="{{i:ui.summaryWeeklyTitle}}">
                   <div class="summary-stat-head">
@@ -41,10 +38,7 @@
                     <span class="summary-stat-pct" id="summaryWeeklyPct">{{i:js.pctRemainingInitial}}</span>
                   </div>
                   <div class="summary-bar"><div class="summary-bar-fill" id="summaryWeeklyBar" style="width:0%"></div></div>
-                  <div class="summary-stat-footer">
-                    <span class="summary-stat-num" id="summaryWeeklyNum">0</span>
-                    <span class="summary-stat-max" id="summaryWeeklyMax">/ 0</span>
-                  </div>
+                  <div class="summary-stat-footer"><span class="summary-stat-num" id="summaryWeeklyNum">0</span><span class="summary-stat-max" id="summaryWeeklyMax">/ 0</span></div>
                 </div>
               </div>
               <div class="usage-stat-bar" id="usageDetails" role="button" tabindex="0" title="{{i:ui.usageDetailModalTitle}}">
@@ -57,10 +51,7 @@
                   <span id="usageAwardedBadge" class="usage-badge-pill is-plus">{{i:js.gainedBadgePlain}}</span>
                   <span id="usageConsumedBadge" class="usage-badge-pill is-minus">{{i:js.consumedBadgePlain}}</span>
                 </div>
-                <button type="button" class="usage-detail-btn" id="btnOpenUsageDetail" title="{{i:ui.usageDetailModalTitle}}">
-                  <span>{{i:ui.detailBtn}}</span>
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
-                </button>
+                <button type="button" class="usage-detail-btn" id="btnOpenUsageDetail" title="{{i:ui.usageDetailModalTitle}}"><span>{{i:ui.detailBtn}}</span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
               </div>
               <div class="usage-stat-bar token-stat-bar" id="tokenStatsBar" role="button" tabindex="0" title="{{i:ui.tokenStatsTitle}}">
                 <div class="usage-stat-title token-stat-title">
@@ -72,10 +63,7 @@
                   <span id="todayTokensBadge" class="usage-badge-pill token-pill-emerald">0 tok</span>
                   <span id="todayCostBadge" class="usage-badge-pill token-pill-amber">$0.00</span>
                 </div>
-                <button type="button" class="usage-detail-btn" id="btnOpenTokenDetail" title="{{i:ui.tokenStatsTitle}}">
-                  <span>{{i:ui.detailBtn}}</span>
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
-                </button>
+                <button type="button" class="usage-detail-btn" id="btnOpenTokenDetail" title="{{i:ui.tokenStatsTitle}}"><span>{{i:ui.detailBtn}}</span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
               </div>
             </div>
           </div>
@@ -100,57 +88,29 @@
         <div class="filter-wrap" id="filterWrap">
           <button type="button" class="filter-trigger" id="filterTrigger" title="{{i:ui.filterByStatus}}">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
-            <span id="filterLabel">{{i:ui.tagAll}}</span>
-            <span class="filter-count" id="filterCount"></span>
+            <span id="filterLabel">{{i:ui.tagAll}}</span><span class="filter-count" id="filterCount"></span>
           </button>
           <div class="filter-dropdown" id="filterDropdown" hidden>
-            <div class="filter-section">
-              <div class="filter-section-title">{{i:ui.filterByStatus}}</div>
-              <div class="filter-options" id="filterOptions"></div>
-            </div>
+            <div class="filter-section"><div class="filter-section-title">{{i:ui.filterByStatus}}</div><div class="filter-options" id="filterOptions"></div></div>
           </div>
         </div>
         <button type="button" class="toolbar-icon-btn" id="privacyModeBtn" title="{{i:ui.privacyTitleOff}}" aria-label="{{i:ui.privacyTitleOff}}">
-          <svg class="privacy-eye" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/>
-            <circle cx="12" cy="12" r="3"/>
-          </svg>
-          <svg class="privacy-eye-off" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true">
-            <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19C5 19 1 12 1 12a20.29 20.29 0 0 1 5.06-5.94"/>
-            <path d="M9.9 4.24A10.84 10.84 0 0 1 12 4c7 0 11 8 11 8a20.88 20.88 0 0 1-2.16 3.19"/>
-            <path d="M14.12 14.12A3 3 0 0 1 9.88 9.88"/>
-            <line x1="1" y1="1" x2="23" y2="23"/>
-          </svg>
+          <svg class="privacy-eye" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>
+          <svg class="privacy-eye-off" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden aria-hidden="true"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19C5 19 1 12 1 12a20.29 20.29 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.84 10.84 0 0 1 12 4c7 0 11 8 11 8a20.88 20.88 0 0 1-2.16 3.19"/><path d="M14.12 14.12A3 3 0 0 1 9.88 9.88"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
         </button>
-        <button type="button" class="toolbar-icon-btn" id="refreshAllBtn" title="{{i:ui.refreshAllTitle}}" aria-label="{{i:ui.refreshAllTitle}}">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
-        </button>
-        <button type="button" class="toolbar-icon-btn" id="btnDoctor" title="{{i:ui.doctorTitle}}" aria-label="{{i:ui.doctorTitle}}">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-        </button>
-        <button type="button" class="toolbar-icon-btn" id="btnExportPool" title="{{i:ui.exportPoolTitle}}" aria-label="{{i:ui.exportPoolTitle}}">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        </button>
+        <button type="button" class="toolbar-icon-btn" id="refreshAllBtn" title="{{i:ui.refreshAllTitle}}" aria-label="{{i:ui.refreshAllTitle}}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
+        <button type="button" class="toolbar-icon-btn" id="btnDoctor" title="{{i:ui.doctorTitle}}" aria-label="{{i:ui.doctorTitle}}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg></button>
+        <button type="button" class="toolbar-icon-btn" id="btnExportPool" title="{{i:ui.exportPoolTitle}}" aria-label="{{i:ui.exportPoolTitle}}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
         <div style="flex:1"></div>
-        <button type="button" class="btn-outline" id="btnGrowthTasks" title="{{i:ui.growthTasksTitle}}">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
-          {{i:ui.growthTasksBtn}}</button>
-        <button type="button" class="btn-outline" id="btnBatchCheckin" title="{{i:ui.batchCheckinTitle}}">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-          {{i:ui.batchCheckinBtn}}</button>
-        <button type="button" class="toolbar-icon-btn" id="btnSettings" title="{{i:ui.settingsBtnTitle}}" aria-label="{{i:ui.settingsBtnTitle}}">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        </button>
+        <button type="button" class="btn-outline" id="btnGrowthTasks" title="{{i:ui.growthTasksTitle}}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>{{i:ui.growthTasksBtn}}</button>
+        <button type="button" class="btn-outline" id="btnBatchCheckin" title="{{i:ui.batchCheckinTitle}}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>{{i:ui.batchCheckinBtn}}</button>
+        <button type="button" class="toolbar-icon-btn" id="btnSettings" title="{{i:ui.settingsBtnTitle}}" aria-label="{{i:ui.settingsBtnTitle}}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
       </div>
 
-      <div class="tag-bar" id="tagBar">
-        <span class="tag-bar-label">{{i:ui.tagLabel}}</span>
-        <div class="tag-list" id="tagList"></div>
-      </div>
-
+      <div class="tag-bar" id="tagBar"><span class="tag-bar-label">{{i:ui.tagLabel}}</span><div class="tag-list" id="tagList"></div></div>
       <div id="accountGrid" class="account-grid"></div>
       <div id="emptyState" class="empty-state" hidden>
-        <p style="margin-bottom: 8px;">{{i:ui.emptyNoAccounts}}</p>
+        <p style="margin-bottom:8px;">{{i:ui.emptyNoAccounts}}</p>
         <button type="button" class="add-account-btn" id="btnEmptyAddAccount" style="flex:none;display:inline-flex;">{{i:ui.addAccount}}</button>
       </div>
     </div>
@@ -174,24 +134,30 @@
           <button type="button" class="add-tab" data-tab="json">{{i:ui.tabJson}}</button>
         </div>
         <div id="addTabOauth" class="add-area">
-          <div class="add-area-card">
-            <svg class="add-area-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            <p class="add-area-text">{{i:ui.oauthFootnote}}</p>
+          <div class="add-area-card"><svg class="add-area-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><p class="add-area-text">{{i:ui.oauthFootnote}}</p></div>
+          <div class="oauth-link-block" id="oauthLinkBlock" hidden>
+            <div class="oauth-link-field">
+              <span class="oauth-link-url" id="oauthLinkUrl"></span>
+              <button type="button" class="oauth-copy-btn" id="btnOAuthCopy" title="{{i:ui.oauthCopyTitle}}" aria-label="{{i:ui.oauthCopyTitle}}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+            </div>
+            <div class="oauth-link-meta" id="oauthLinkMeta"></div>
           </div>
-          <div class="add-area-actions"><button type="button" class="primary" id="btnStartOAuth">{{i:ui.startOAuth}}</button></div>
+          <div class="oauth-status" id="oauthStatus" hidden>
+            <span class="oauth-status-spinner" aria-hidden="true"></span>
+            <span class="oauth-status-text" id="oauthStatusText"></span>
+          </div>
+          <div class="oauth-status-hint" id="oauthStatusHint" hidden>{{i:ui.oauthAutoClose}}</div>
+          <div class="add-area-actions">
+            <button type="button" class="primary" id="btnStartOAuth" hidden>{{i:ui.oauthRegenerate}}</button>
+            <button type="button" class="primary oauth-open-btn" id="btnOpenOAuth" hidden><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span>{{i:ui.oauthOpenBrowser}}</span></button>
+          </div>
         </div>
         <div id="addTabCockpit" class="add-area" hidden>
-          <div class="add-area-card">
-            <svg class="add-area-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <p class="add-area-text">{{i:ui.cockpitFootnote}}</p>
-          </div>
+          <div class="add-area-card"><svg class="add-area-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><p class="add-area-text">{{i:ui.cockpitFootnote}}</p></div>
           <div class="add-area-actions"><button type="button" class="primary" id="btnStartCockpitImport">{{i:ui.startCockpitImport}}</button></div>
         </div>
         <div id="addTabLocal" class="add-area" hidden>
-          <div class="add-area-card">
-            <svg class="add-area-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            <p class="add-area-text">{{i:ui.localFootnote}}</p>
-          </div>
+          <div class="add-area-card"><svg class="add-area-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><p class="add-area-text">{{i:ui.localFootnote}}</p></div>
           <div class="add-area-actions"><button type="button" class="primary" id="btnImportLocal">{{i:ui.importLocalBtn}}</button></div>
         </div>
         <div id="addTabJson" class="add-area" hidden>
@@ -202,10 +168,7 @@
           <textarea id="importJsonText" class="batch-textarea" rows="7" placeholder="{{i:ui.jsonPlaceholder}}"></textarea>
           <details class="batch-example">
             <summary>{{i:ui.smartFeaturesSummary}}</summary>
-            <div class="batch-example-content">
-              <div class="batch-example-label">{{i:ui.smartFeaturesLabel}}</div>
-              <pre class="batch-example-code">{{i:ui.smartFeaturesCode}}</pre>
-            </div>
+            <div class="batch-example-content"><div class="batch-example-label">{{i:ui.smartFeaturesLabel}}</div><pre class="batch-example-code">{{i:ui.smartFeaturesCode}}</pre></div>
           </details>
           <div class="add-area-actions"><button type="button" class="primary" id="btnImportJson">{{i:ui.smartImportBtn}}</button></div>
         </div>
@@ -217,14 +180,9 @@
   <div id="taskModalOverlay" class="modal-overlay" hidden>
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="taskModalTitle">
       <div class="modal-header task-header">
-        <div class="task-header-left">
-          <h3 id="taskModalTitle">{{i:ui.taskHeader}}</h3>
-          <span class="grid-health-badge grid-health-ok" id="taskHeaderBadge">0</span>
-        </div>
+        <div class="task-header-left"><h3 id="taskModalTitle">{{i:ui.taskHeader}}</h3><span class="grid-health-badge grid-health-ok" id="taskHeaderBadge">0</span></div>
         <div class="task-header-right">
-          <button type="button" class="toolbar-icon-btn" id="btnTaskRefresh" title="{{i:ui.taskRefreshTitle}}" aria-label="{{i:ui.taskRefreshTitle}}">
-            <svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
-          </button>
+          <button type="button" class="toolbar-icon-btn" id="btnTaskRefresh" title="{{i:ui.taskRefreshTitle}}" aria-label="{{i:ui.taskRefreshTitle}}"><svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
           <button type="button" class="modal-close" id="taskModalClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button>
         </div>
       </div>
@@ -236,16 +194,11 @@
               <span style="font-size:12px;color:var(--muted);">{{i:ui.taskExecTarget}}</span>
               <span id="taskAccountSummary" style="font-size:12px;font-weight:600;color:var(--vscode-foreground);">{{i:js.taskSelectedInit}}</span>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;">
-              <span class="batch-count" id="taskSelCount">{{i:js.selectedInit}}</span>
-              <span class="task-drawer-arrow" id="taskDrawerArrow">▾</span>
-            </div>
+            <div style="display:flex;align-items:center;gap:6px;"><span class="batch-count" id="taskSelCount">{{i:js.selectedInit}}</span><span class="task-drawer-arrow" id="taskDrawerArrow">▾</span></div>
           </div>
           <div class="task-account-drawer" id="taskAccountDrawer" hidden>
             <div class="task-drawer-tools">
-              <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;color:var(--muted);">
-                <input type="checkbox" id="taskSelAll"> <span>{{i:ui.selectAll}}</span>
-              </label>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;color:var(--muted);"><input type="checkbox" id="taskSelAll"> <span>{{i:ui.selectAll}}</span></label>
               <div style="flex:1"></div>
               <button class="task-drawer-btn" id="taskSelActiveOnly" type="button">{{i:ui.activeOnly}}</button>
               <button class="task-drawer-btn" id="taskSelInvert" type="button">{{i:ui.invert}}</button>
@@ -253,7 +206,6 @@
             <div id="taskAcctList" class="task-acct-list"></div>
           </div>
         </div>
-
         <div id="taskAssetDashboard" class="task-asset">
           <div class="task-asset-main">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;color:var(--muted);" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
@@ -265,25 +217,17 @@
             <div><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;color:var(--muted);" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span id="assetEnergyText">{{i:ui.assetEnergyInit}}</span></div>
           </div>
         </div>
-
         <div class="task-stats-row">
           <span class="task-stat"><b id="taskCount">0</b><i>{{i:ui.taskTotal}}</i></span>
           <span class="task-stat-divider"></span>
           <span class="task-stat"><b id="taskDoneStat" class="is-ok">0 / 0</b><i>{{i:ui.taskDoneStat}}</i></span>
         </div>
-
-        <div id="taskSkeleton" style="display:none;flex-direction:column;gap:8px;">
-          <div class="skeleton-card" style="height:64px;"></div>
-          <div class="skeleton-card" style="height:64px;"></div>
-          <div class="skeleton-card" style="height:64px;"></div>
-        </div>
+        <div id="taskSkeleton" style="display:none;flex-direction:column;gap:8px;"><div class="skeleton-card" style="height:64px;"></div><div class="skeleton-card" style="height:64px;"></div><div class="skeleton-card" style="height:64px;"></div></div>
         <div id="taskList" class="task-list"></div>
         <div id="taskEmpty" class="empty-state" hidden><p>{{i:ui.taskEmptyHint}}</p></div>
       </div>
       <div class="task-view-footer action-row">
-        <div style="flex:1;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-          <span id="taskFooterHint">{{i:ui.taskFooterHint}}</span>
-        </div>
+        <div style="flex:1;font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;"><span id="taskFooterHint">{{i:ui.taskFooterHint}}</span></div>
         <button type="button" class="btn-outline" id="btnTaskAcceptAll">{{i:ui.acceptAllBtn}}</button>
         <button type="button" class="primary" id="btnTaskRunAuto">{{i:ui.runAutoBtn}}</button>
       </div>
@@ -298,24 +242,15 @@
         <div class="modal-body">
           <div class="modal-progress-bar"><div class="modal-progress-fill" id="taskBatchProgressFill" style="width:0%"></div></div>
           <div class="modal-progress-text" id="taskBatchProgressText">{{i:ui.progressInit}}</div>
-          <div id="taskProgressBox" style="padding:8px;border:1px solid var(--card-border);border-radius:var(--radius-sm);background:rgba(0,0,0,0.03);max-height:160px;overflow-y:auto;">
-            <div id="taskProgressLines" style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;font-family:var(--font-mono);"></div>
-          </div>
-          <div style="display:flex;justify-content:flex-end;margin-top:8px;">
-            <button type="button" class="modal-cancel-btn" id="btnTaskStop" style="color:var(--gh-red,#ef4444);border-color:rgba(239,68,68,0.3);">{{i:ui.stopBtn}}</button>
-          </div>
+          <div id="taskProgressBox" style="padding:8px;border:1px solid var(--card-border);border-radius:var(--radius-sm);background:rgba(0,0,0,0.03);max-height:160px;overflow-y:auto;"><div id="taskProgressLines" style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;font-family:var(--font-mono);"></div></div>
+          <div style="display:flex;justify-content:flex-end;margin-top:8px;"><button type="button" class="modal-cancel-btn" id="btnTaskStop" style="color:var(--gh-red,#ef4444);border-color:rgba(239,68,68,0.3);">{{i:ui.stopBtn}}</button></div>
         </div>
       </div>
       <div id="taskResultStage" hidden>
-        <div class="modal-header">
-          <h3 id="taskResultHeaderTitle">{{i:ui.resultTitle}}</h3>
-          <button type="button" class="modal-close" id="taskResultCloseX" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button>
-        </div>
+        <div class="modal-header"><h3 id="taskResultHeaderTitle">{{i:ui.resultTitle}}</h3><button type="button" class="modal-close" id="taskResultCloseX" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button></div>
         <div class="modal-body">
           <div style="text-align:center;margin:6px 0 10px;">
-            <div id="taskResultIcon" style="display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:50%;background:rgba(16,185,129,0.12);color:var(--ac-emerald,#10b981);margin-bottom:8px;">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
-            </div>
+            <div id="taskResultIcon" style="display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;border-radius:50%;background:rgba(16,185,129,0.12);color:var(--ac-emerald,#10b981);margin-bottom:8px;"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></div>
             <div id="taskResultMainTitle" style="font-size:14px;font-weight:600;">{{i:ui.resultDoneInit}}</div>
             <div id="taskResultSubTitle" style="font-size:12px;color:var(--muted);margin-top:2px;">{{i:ui.resultSubInit}}</div>
           </div>
@@ -327,94 +262,50 @@
           </div>
           <div style="font-size:12px;font-weight:600;color:var(--muted);">{{i:ui.accountDetails}}</div>
           <div id="taskResultDetails" style="max-height:130px;overflow-y:auto;border:1px solid var(--card-border);border-radius:var(--radius-sm);padding:6px;display:flex;flex-direction:column;gap:4px;font-size:12px;"></div>
-          <div style="display:flex;justify-content:flex-end;margin-top:8px;">
-            <button type="button" class="primary" id="btnTaskResultClose" style="min-width:100px;">{{i:common.done}}</button>
-          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:8px;"><button type="button" class="primary" id="btnTaskResultClose" style="min-width:100px;">{{i:common.done}}</button></div>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- 通用确认模态框 -->
+  <!-- 通用确认 / 导出 / 重启 / 编辑元数据 模态框 -->
   <div id="confirmOverlay" class="modal-overlay" hidden>
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" style="width:min(360px,92vw);">
-      <div class="modal-header">
-        <h3 id="confirmTitle">{{i:ui.confirmTitle}}</h3>
-        <button type="button" class="modal-close" id="confirmClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button>
-      </div>
+      <div class="modal-header"><h3 id="confirmTitle">{{i:ui.confirmTitle}}</h3><button type="button" class="modal-close" id="confirmClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button></div>
       <div class="modal-body"><div id="confirmMsg" style="font-size:12.5px;line-height:1.6;"></div></div>
-      <div class="modal-footer" style="justify-content:flex-end;">
-        <button type="button" class="modal-cancel-btn" id="confirmCancel">{{i:common.cancel}}</button>
-        <button type="button" class="primary" id="confirmOk" style="min-width:70px;">{{i:common.ok}}</button>
-      </div>
+      <div class="modal-footer modal-footer-end"><button type="button" class="modal-cancel-btn" id="confirmCancel">{{i:common.cancel}}</button><button type="button" class="primary" id="confirmOk" style="min-width:70px;">{{i:common.ok}}</button></div>
     </div>
   </div>
 
-  <!-- 导出号池选择模态框 -->
   <div id="exportModalOverlay" class="modal-overlay" hidden>
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="exportModalTitle" style="width:min(380px,92vw);">
-      <div class="modal-header">
-        <h3 id="exportModalTitle">{{i:ui.exportModalTitle}}</h3>
-        <button type="button" class="modal-close" id="exportModalClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button>
-      </div>
+      <div class="modal-header"><h3 id="exportModalTitle">{{i:ui.exportModalTitle}}</h3><button type="button" class="modal-close" id="exportModalClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button></div>
       <div class="modal-body">
         <div style="font-size:12px;color:var(--muted);line-height:1.5;">{{i:ui.exportPrompt}}</div>
-        <button type="button" class="settings-card" id="btnExportFull" style="text-align:left;cursor:pointer;color:inherit;width:100%;">
-          <div style="font-size:12.5px;font-weight:600;">{{i:ui.exportFull}}</div>
-          <div style="font-size:11.5px;color:var(--muted);line-height:1.45;">{{i:ui.exportFullDesc}}</div>
-        </button>
-        <button type="button" class="settings-card" id="btnExportMasked" style="text-align:left;cursor:pointer;color:inherit;width:100%;">
-          <div style="font-size:12.5px;font-weight:600;">{{i:ui.exportMasked}}</div>
-          <div style="font-size:11.5px;color:var(--muted);line-height:1.45;">{{i:ui.exportMaskedDesc}}</div>
-        </button>
+        <button type="button" class="settings-card export-option-btn" id="btnExportFull"><div class="export-option-title">{{i:ui.exportFull}}</div><div class="export-option-desc">{{i:ui.exportFullDesc}}</div></button>
+        <button type="button" class="settings-card export-option-btn" id="btnExportMasked"><div class="export-option-title">{{i:ui.exportMasked}}</div><div class="export-option-desc">{{i:ui.exportMaskedDesc}}</div></button>
       </div>
     </div>
   </div>
 
-  <!-- 重启引导模态框 -->
   <div id="restartModalOverlay" class="modal-overlay" hidden>
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="restartModalTitle" style="width:min(380px,92vw);">
-      <div class="modal-header">
-        <h3 id="restartModalTitle">{{i:ui.restartModalTitle}}</h3>
-        <button type="button" class="modal-close" id="restartModalClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button>
-      </div>
+      <div class="modal-header"><h3 id="restartModalTitle">{{i:ui.restartModalTitle}}</h3><button type="button" class="modal-close" id="restartModalClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button></div>
       <div class="modal-body"><div style="font-size:12px;color:var(--muted);line-height:1.6;white-space:pre-line;">{{i:ui.restartModalBody}}</div></div>
-      <div class="modal-footer" style="justify-content:flex-end;">
-        <button type="button" class="modal-cancel-btn" id="restartLaterBtn">{{i:ui.restartLater}}</button>
-        <button type="button" class="primary" id="restartNowBtn" style="min-width:74px;">{{i:ui.restartNow}}</button>
-      </div>
+      <div class="modal-footer modal-footer-end"><button type="button" class="modal-cancel-btn" id="restartLaterBtn">{{i:ui.restartLater}}</button><button type="button" class="primary" id="restartNowBtn" style="min-width:74px;">{{i:ui.restartNow}}</button></div>
     </div>
   </div>
 
-  <!-- 编辑标签与备注模态框 -->
   <div id="editMetaModalOverlay" class="modal-overlay" hidden>
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="editMetaModalTitle" style="width:min(400px,92vw);">
-      <div class="modal-header">
-        <h3 id="editMetaModalTitle">{{i:ui.editMetaTitle}}</h3>
-        <button type="button" class="modal-close" id="editMetaClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button>
-      </div>
+      <div class="modal-header"><h3 id="editMetaModalTitle">{{i:ui.editMetaTitle}}</h3><button type="button" class="modal-close" id="editMetaClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button></div>
       <div class="modal-body">
-        <div>
-          <div style="font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px;">{{i:ui.editMetaAccount}}</div>
-          <div id="editMetaAccountName" style="font-size:12.5px;font-weight:600;"></div>
-        </div>
-        <div>
-          <label for="editMetaDisplayName" style="display:block;font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px;">{{i:ui.editMetaDisplayNameLabel}}</label>
-          <input type="text" id="editMetaDisplayName" maxlength="64" placeholder="{{i:ui.editMetaDisplayNamePlaceholder}}" autocomplete="off">
-        </div>
-        <div>
-          <label for="editMetaTags" style="display:block;font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px;">{{i:ui.editMetaTagsLabel}}</label>
-          <input type="text" id="editMetaTags" placeholder="{{i:ui.editMetaTagsPlaceholder}}">
-        </div>
-        <div>
-          <label for="editMetaNotes" style="display:block;font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px;">{{i:ui.editMetaNotesLabel}}</label>
-          <textarea id="editMetaNotes" rows="3" style="resize:none;" placeholder="{{i:ui.editMetaNotesPlaceholder}}"></textarea>
-        </div>
+        <div><div class="field-label-sm">{{i:ui.editMetaAccount}}</div><div id="editMetaAccountName" style="font-size:12.5px;font-weight:600;"></div></div>
+        <div><label for="editMetaDisplayName" class="field-label-sm">{{i:ui.editMetaDisplayNameLabel}}</label><input type="text" id="editMetaDisplayName" maxlength="64" placeholder="{{i:ui.editMetaDisplayNamePlaceholder}}" autocomplete="off"></div>
+        <div><label for="editMetaTags" class="field-label-sm">{{i:ui.editMetaTagsLabel}}</label><input type="text" id="editMetaTags" placeholder="{{i:ui.editMetaTagsPlaceholder}}"></div>
+        <div><label for="editMetaNotes" class="field-label-sm">{{i:ui.editMetaNotesLabel}}</label><textarea id="editMetaNotes" rows="3" style="resize:none;" placeholder="{{i:ui.editMetaNotesPlaceholder}}"></textarea></div>
       </div>
-      <div class="modal-footer" style="justify-content:flex-end;">
-        <button type="button" class="modal-cancel-btn" id="editMetaCancel">{{i:common.cancel}}</button>
-        <button type="button" class="primary" id="editMetaSave" style="min-width:70px;">{{i:common.save}}</button>
-      </div>
+      <div class="modal-footer modal-footer-end"><button type="button" class="modal-cancel-btn" id="editMetaCancel">{{i:common.cancel}}</button><button type="button" class="primary" id="editMetaSave" style="min-width:70px;">{{i:common.save}}</button></div>
     </div>
   </div>
 
@@ -428,9 +319,7 @@
           <span class="model-stats-badge" id="modelStatsGrandTotal" hidden></span>
         </div>
         <div style="display:flex;align-items:center;gap:6px;">
-          <button type="button" class="icon-btn" id="btnRefreshUsage" title="{{i:ui.refreshStatsTitle}}" aria-label="{{i:ui.refreshStatsTitle}}" style="margin-left:4px;">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
-          </button>
+          <button type="button" class="icon-btn" id="btnRefreshUsage" title="{{i:ui.refreshStatsTitle}}" aria-label="{{i:ui.refreshStatsTitle}}" style="margin-left:4px;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg></button>
           <button type="button" class="modal-close" id="usageModalClose" title="{{i:common.close}}" aria-label="{{i:common.close}}">×</button>
         </div>
       </div>
@@ -456,10 +345,7 @@
           <div id="modelStatsBody" class="model-modal-body-grid"><div class="empty-state usage-list-empty">{{i:ui.modelStatsEmpty}}</div></div>
         </div>
         <div id="tabContentLogs" class="usage-tab-content" hidden>
-          <div class="usage-list-head" style="margin-bottom:6px;">
-            <span class="usage-list-title">{{i:ui.usageRecords}}</span>
-            <span class="usage-list-count" id="usageRecordsCount"></span>
-          </div>
+          <div class="usage-list-head" style="margin-bottom:6px;"><span class="usage-list-title">{{i:ui.usageRecords}}</span><span class="usage-list-count" id="usageRecordsCount"></span></div>
           <div id="usageRecordsList" class="usage-list"><div class="empty-state usage-list-empty">{{i:ui.usageEmpty}}</div></div>
         </div>
         <div id="tabContentTokens" class="usage-tab-content" hidden>
@@ -479,24 +365,14 @@
             </div>
             <div class="model-modal-filters">
               <div class="model-filter-field"><select class="model-stats-select" id="tokenStatsAccount" title="{{i:ui.modelStatsAccountTitle}}" aria-label="{{i:ui.modelStatsAccountTitle}}"></select></div>
-              <div class="model-filter-field">
-                <select class="model-stats-select" id="tokenStatsSource" title="{{i:ui.tokenSourceTitle}}" aria-label="{{i:ui.tokenSourceTitle}}">
-                  <option value="all">{{i:ui.tokenSourceAll}}</option>
-                  <option value="ide">{{i:ui.tokenSourceIde}}</option>
-                  <option value="cli">{{i:ui.tokenSourceCli}}</option>
-                  <option value="workbuddy">{{i:ui.tokenSourceWorkbuddy}}</option>
-                </select>
-              </div>
+              <div class="model-filter-field"><select class="model-stats-select" id="tokenStatsSource" title="{{i:ui.tokenSourceTitle}}" aria-label="{{i:ui.tokenSourceTitle}}"><option value="all">{{i:ui.tokenSourceAll}}</option><option value="ide">{{i:ui.tokenSourceIde}}</option><option value="cli">{{i:ui.tokenSourceCli}}</option><option value="workbuddy">{{i:ui.tokenSourceWorkbuddy}}</option></select></div>
             </div>
           </div>
           <div id="tokenStatsKpiBar" class="model-kpi-grid"></div>
           <div id="tokenStatsBody" class="model-modal-body-grid"><div class="empty-state usage-list-empty">{{i:ui.tokenEmpty}}</div></div>
         </div>
       </div>
-      <div class="modal-footer">
-        <span class="model-modal-hint" id="usageModalHint">{{i:ui.modelDailyHint}}</span>
-        <button class="modal-cancel-btn" id="usageModalCancel" type="button">{{i:common.close}}</button>
-      </div>
+      <div class="modal-footer"><span class="model-modal-hint" id="usageModalHint">{{i:ui.modelDailyHint}}</span><button class="modal-cancel-btn" id="usageModalCancel" type="button">{{i:common.close}}</button></div>
     </div>
   </div>
 
@@ -547,14 +423,7 @@
             </div>
             <div class="settings-field-row" style="padding-top:4px;">
               <span class="settings-field-label">{{i:ui.candidateStrategy}}</span>
-              <div style="flex:1;max-width:240px;">
-                <select id="setAutoSwitchStrategy" class="settings-select-ctrl">
-                  <option value="highest_quota">{{i:ui.strategyHighest}}</option>
-                  <option value="lru">{{i:ui.strategyLru}}</option>
-                  <option value="round_robin">{{i:ui.strategyRound}}</option>
-                  <option value="health_priority">{{i:ui.strategyHealth}}</option>
-                </select>
-              </div>
+              <div style="flex:1;max-width:240px;"><select id="setAutoSwitchStrategy" class="settings-select-ctrl"><option value="highest_quota">{{i:ui.strategyHighest}}</option><option value="lru">{{i:ui.strategyLru}}</option><option value="round_robin">{{i:ui.strategyRound}}</option><option value="health_priority">{{i:ui.strategyHealth}}</option></select></div>
             </div>
             <div class="settings-checklist">
               <label class="settings-check-item"><input type="checkbox" id="setAutoSwitchOn429"><span>{{i:ui.on429Label}}</span></label>
@@ -571,13 +440,7 @@
             </div>
             <div class="settings-field-row">
               <span class="settings-field-label">{{i:ui.languageLabel}}</span>
-              <div style="flex:1;max-width:220px;">
-                <select id="setLocale" class="settings-select-ctrl">
-                  <option value="auto">{{i:ui.languageAuto}}</option>
-                  <option value="zh">{{i:ui.languageZh}}</option>
-                  <option value="en">{{i:ui.languageEn}}</option>
-                </select>
-              </div>
+              <div style="flex:1;max-width:220px;"><select id="setLocale" class="settings-select-ctrl"><option value="auto">{{i:ui.languageAuto}}</option><option value="zh">{{i:ui.languageZh}}</option><option value="en">{{i:ui.languageEn}}</option></select></div>
             </div>
             <div class="settings-checklist"><label class="settings-check-item"><input type="checkbox" id="setPrivacyModeDefault"><span>{{i:ui.privacyDefaultLabel}}</span></label></div>
           </div>
@@ -588,10 +451,7 @@
                 <div class="settings-card-icon-box"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></div>
                 <div><div class="settings-card-title">{{i:ui.updateSection}}</div><div class="settings-card-desc">{{i:ui.updateDesc}}</div></div>
               </div>
-              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                <span id="currentVersionTag" class="version-tag-pill">v1.4.7</span>
-                <button class="settings-action-btn btn-outline" id="btnManualCheckUpdate" type="button">{{i:ui.checkUpdateBtn}}</button>
-              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><span id="currentVersionTag" class="version-tag-pill">v1.4.11</span><button class="settings-action-btn btn-outline" id="btnManualCheckUpdate" type="button">{{i:ui.checkUpdateBtn}}</button></div>
             </div>
             <div class="settings-checklist">
               <label class="settings-check-item"><input type="checkbox" id="setUpdateAutoCheck"><span>{{i:ui.autoCheckLabel}}</span></label>
@@ -603,10 +463,7 @@
       </div>
       <div class="modal-footer">
         <button class="settings-action-btn btn-outline" id="btnSettingsReset" type="button">{{i:ui.resetBtn}}</button>
-        <div style="display:flex;gap:10px;">
-          <button class="settings-action-btn modal-cancel-btn" id="btnSettingsCancel" type="button">{{i:common.cancel}}</button>
-          <button class="settings-action-btn primary" id="btnSettingsSave" type="button" style="min-width:96px;">{{i:ui.saveSettingsBtn}}</button>
-        </div>
+        <div style="display:flex;gap:10px;"><button class="settings-action-btn modal-cancel-btn" id="btnSettingsCancel" type="button">{{i:common.cancel}}</button><button class="settings-action-btn primary" id="btnSettingsSave" type="button" style="min-width:96px;">{{i:ui.saveSettingsBtn}}</button></div>
       </div>
     </div>
   </div>
