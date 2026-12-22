@@ -12,8 +12,10 @@ import {
   CooldownEventFile,
   ModelQuotaMeta,
   ModelQuotaSnapshot,
+  isValidModelDisplayName,
   loadCooldownEvents,
-  pruneAndSaveCooldownEvents
+  pruneAndSaveCooldownEvents,
+  sanitizeModelNames
 } from './cooldownLogWatcher';
 
 /**
@@ -49,7 +51,7 @@ export interface AccountModelQuotaSyncResult {
   ok: boolean; uid: string; items: ModelQuotaSnapshot[]; unsupported?: boolean; unauthorized?: boolean; skipped?: boolean; error?: string;
 }
 export interface BatchModelQuotaSyncReport { total: number; synced: number; skipped: number; unsupported: number; failed: number; errors: string[]; }
-export interface ModelCatalogOptions { appRoot?: string; productCacheDir?: string; productJsonPaths?: string[]; extraModelNames?: Record<string, string>; }
+export interface ModelCatalogOptions { appRoot?: string; productCacheDir?: string; harnessProductDir?: string; productJsonPaths?: string[]; extraModelNames?: Record<string, string>; }
 export interface ModelQuotaServiceOptions {
   baseUrl?: string; checkinService?: Pick<CheckinService, 'tryRefreshAccountToken'>;
   appRoot?: string; productCacheDir?: string; productJsonPaths?: string[]; catalogTtlMs?: number; dedupMs?: number;
@@ -151,9 +153,13 @@ export function discoverModelCatalog(options: ModelCatalogOptions = {}): ModelCa
   const modelIds = new Set<string>();
   const modelNames: Record<string, string> = {};
 
-  const cacheDir = options.productCacheDir ?? path.join(PATHS.EXTENSION_DATA_DIR, 'Public', 'cloud-product-cache');
-  try {
-    if (cacheDir && fs.existsSync(cacheDir)) {
+  const cacheDirs = [
+    options.productCacheDir ?? path.join(PATHS.EXTENSION_DATA_DIR, 'Public', 'cloud-product-cache'),
+    options.harnessProductDir ?? path.join(PATHS.EXTENSION_DATA_DIR, 'Public', 'agent-harness', 'product')
+  ];
+  for (const cacheDir of cacheDirs) {
+    try {
+      if (!cacheDir || !fs.existsSync(cacheDir)) continue;
       const files = fs.readdirSync(cacheDir).filter((f) => f.endsWith('.json'))
         .map((f) => { const full = path.join(cacheDir, f); try { return { full, mtimeMs: fs.statSync(full).mtimeMs }; } catch { return null; } })
         .filter((x): x is { full: string; mtimeMs: number } => Boolean(x))
@@ -161,13 +167,14 @@ export function discoverModelCatalog(options: ModelCatalogOptions = {}): ModelCa
       for (const f of files.slice(0, 3)) {
         try {
           const parsed = JSON.parse(fs.readFileSync(f.full, 'utf8'));
+          const prevCount = modelIds.size;
           collectPriorityFreeModelsFromConfig(parsed, modelIds, modelNames);
           collectModelsFromArray(parsed?.data?.models || parsed?.configuration?.models || parsed?.models, modelIds, modelNames);
-          if (modelIds.size > 0) break;
+          if (modelIds.size > prevCount) break;
         } catch { /* ignore */ }
       }
-    }
-  } catch { /* ignore */ }
+    } catch { /* ignore */ }
+  }
 
   const productPaths = options.productJsonPaths ?? Array.from(new Set([
     ...(options.appRoot ? [path.join(options.appRoot, 'extensions', 'genie', 'product.json')] : []),
@@ -186,11 +193,11 @@ export function discoverModelCatalog(options: ModelCatalogOptions = {}): ModelCa
       const cleanId = id.trim();
       if (!cleanId || cleanId.startsWith('custom-local:') || IGNORED_MODEL_IDS.has(cleanId.toLowerCase())) continue;
       modelIds.add(cleanId);
-      if (name && !modelNames[cleanId]) modelNames[cleanId] = name;
+      if (isValidModelDisplayName(name) && !modelNames[cleanId]) modelNames[cleanId] = name.trim();
     }
   }
   for (const [id, name] of FALLBACK_FREE_MODEL_SEEDS) { modelIds.add(id); if (!modelNames[id]) modelNames[id] = name; }
-  return { modelIds: Array.from(modelIds), modelNames };
+  return { modelIds: Array.from(modelIds), modelNames: sanitizeModelNames(modelNames) };
 }
 
 const statusPriority = (s: ResolvedModelStatus['status']): number => (s === 'exhausted' ? 0 : s === 'low' ? 1 : 2);
@@ -368,7 +375,7 @@ export class ModelQuotaService extends EventEmitter {
   }
 
   private applyWritesToFile(file: CooldownEventFile, writes: PendingQuotaWrite[], modelNames: Record<string, string>): void {
-    file.modelNames = { ...modelNames, ...file.modelNames };
+    file.modelNames = sanitizeModelNames({ ...sanitizeModelNames(file.modelNames), ...sanitizeModelNames(modelNames) });
     file.quotaByUid = file.quotaByUid || {};
     file.quotaMetaByUid = file.quotaMetaByUid || {};
     for (const { scopeKey, items, meta } of writes) {
@@ -452,6 +459,9 @@ export class ModelQuotaService extends EventEmitter {
       return { ok: false, uid, items: [], unsupported: true, error: outcome.error };
     }
     if (outcome.error || outcome.unauthorized) {
+      if (outcome.unauthorized && !working.refreshToken && store && typeof store.updateStatus === 'function') {
+        await store.updateStatus(account.id, 'expired').catch(() => {});
+      }
       enqueueOrPersist({ scopeKey, items: null, meta: { updatedAt: Date.now(), source: 'api', error: outcome.error || 'unauthorized' } }, false);
       return { ok: false, uid, items: [], unauthorized: outcome.unauthorized, error: outcome.error || 'unauthorized' };
     }
@@ -469,7 +479,8 @@ export class ModelQuotaService extends EventEmitter {
     const eligible: CodeBuddyAccount[] = [];
 
     for (const acc of accounts) {
-      if (acc.status === 'disabled' || (acc.status === 'expired' && !acc.refreshToken) || !acc.uid || !acc.accessToken) { report.skipped++; continue; }
+      const rtRejected = Boolean(acc.refreshToken && typeof (this.checkinService as any)?.isRefreshTokenRejected === 'function' && (this.checkinService as any).isRefreshTokenRejected(acc.refreshToken));
+      if (acc.status === 'disabled' || (acc.status === 'expired' && (!acc.refreshToken || rtRejected)) || !acc.uid || !acc.accessToken) { report.skipped++; continue; }
       const key = `${acc.uid}:${extractEnterpriseInfo(acc).enterpriseId || 'personal'}`;
       if (seenUids.has(key)) { report.skipped++; continue; }
       seenUids.add(key);

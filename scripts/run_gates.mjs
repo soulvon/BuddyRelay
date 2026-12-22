@@ -14,6 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // 按耗时从长到短排列（LJF），配合自适应并发度最大化缩减关键路径
 const GATES = [
+  'scripts/test_v5_hotswap_and_resilience.mjs',
   'scripts/test_switch_resilience.mjs',
   'scripts/test_patch_anchor.mjs',
   'scripts/test_elevated_patch.mjs',

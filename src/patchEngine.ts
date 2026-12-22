@@ -7,6 +7,9 @@ import * as child_process from 'child_process';
 import { PATHS, PATCH_V5 } from './constants';
 import { atomicWriteFileSync } from './atomicFile';
 import { t } from './i18n';
+import {
+  CompanionCopyItem, CompanionHealSummary, checkCompanionPatches, healCompanionPatches, restoreCompanionPatches
+} from './companionPatcher';
 
 export interface PatchCheckResult {
   mainJsFound: boolean;
@@ -25,6 +28,7 @@ export interface ElevationPlan {
   stagedMainPath: string;
   stagedOriginPath?: string;
   backupCreated: boolean;
+  companionCopies?: CompanionCopyItem[];
 }
 
 export interface ElevatedApplyResult {
@@ -54,6 +58,7 @@ export interface PatchApplyResult {
   repatched?: boolean;
   needsElevation?: boolean;
   elevationPlan?: ElevationPlan;
+  companionSummary?: CompanionHealSummary;
   message: string;
   error?: string;
   detail?: string;
@@ -108,6 +113,12 @@ const elevateFail = (mainJsPath: string, message: string, error: string, detail?
 
 const RESTORE_SIG_RE = /async restoreSession\([^)]*\)\{/g;
 const BOOT_ANCHOR_RE = /constructor\([^)]*\)\{(?=this\.instantiationService=)/g;
+const AUTH_EPOCH_5X_RE = /(onDidChangeSession\(([A-Za-z_$][\w$]*)=>\{try\{const ([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*\(\2\)\);)\3!==([A-Za-z_$][\w$]*)&&\(\4=\3,([A-Za-z_$][\w$]*)\+\+,this\.currentNativeChatAuthorityEpoch=\5\);/;
+const READ_PLANE_5X_RE = /(onDidChangeSession\(([A-Za-z_$][\w$]*)=>\{const ([A-Za-z_$][\w$]*)=[A-Za-z_$][\w$]*\(\2\);)\3!==([A-Za-z_$][\w$]*)&&\(\4=\3,(this\.logService\.info\("\[ReadPlane\] account changed; restarting local history workers"\),this\.conversationReadService\?\.resetLocalWorkers\(\),this\.readPlaneRouter\?\.reset\(\))\)\}\)/;
+const PRINCIPAL_GUARD_5X_RE = /(assertPrincipalRequest\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\{if\(\2\.accountGeneration!==this\._accountGeneration\)throw new Error\("stale_account_generation"\);if\()(\3&&\3!==\2\.userId)(\)throw this\.logService\.warn\(`\[SessionBusV2\]\[main\] catalog principal mismatch)/;
+const REFRESH_SYNC_5X_RE = /(([A-Za-z_$][\w$]*)&&\(\2\.auth\.lastRefreshTime=Date\.now\(\),await this\.storeSession\(\2\),)(this\.currentSession=\2,this\._onDidChangeSession\.fire\(\2\),)/;
+const RESUME_REFRESH_5X_RE = /(function [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)\{if\(!\2\?\.auth\.refreshToken\)return!1;const ([A-Za-z_$][\w$]*)=\2\.auth\.expiresAt\|\|0;if\(\4>0&&\4-\3<=[A-Za-z_$][\w$]*\)return!0;const ([A-Za-z_$][\w$]*)=\2\.auth\.lastRefreshTime\|\|0;return )(\5>0&&\3-\5>=[A-Za-z_$][\w$]*)(\})/;
+const SESSION_PRESENCE_5X_RE = /(this\.schedule\()(this\.restoreSettled\?this\.deps\.loginDelayMs\?\?[A-Za-z_$][\w$]*:this\.deps\.restoreDelayMs\?\?[A-Za-z_$][\w$]*)(\))/;
 const ESM_SYNTAX_ERR_RE = /Cannot use import statement outside a module|Unexpected token 'export'|Cannot use 'import\.meta' outside a module/i;
 const VALID_SYNTAX_CACHE_MAX = 16;
 
@@ -120,6 +131,19 @@ export function buildElevationArtifacts(platform: NodeJS.Platform, plan: Elevati
     const dOrigin = plan.stagedOriginPath && plan.originPath ? escapePsSingle(plan.originPath) : '';
     const sMain = escapePsSingle(plan.stagedMainPath);
     const dMain = escapePsSingle(plan.mainJsPath);
+    const extraCopies: string[] = [];
+    for (const item of plan.companionCopies || []) {
+      if (item.stagedOriginPath && item.originPath) {
+        extraCopies.push(
+          `  if (Test-Path -LiteralPath '${escapePsSingle(item.originPath)}') { Set-ItemProperty -LiteralPath '${escapePsSingle(item.originPath)}' -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }`,
+          `  Copy-Item -LiteralPath '${escapePsSingle(item.stagedOriginPath)}' -Destination '${escapePsSingle(item.originPath)}' -Force`
+        );
+      }
+      extraCopies.push(
+        `  if (Test-Path -LiteralPath '${escapePsSingle(item.targetPath)}') { Set-ItemProperty -LiteralPath '${escapePsSingle(item.targetPath)}' -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }`,
+        `  Copy-Item -LiteralPath '${escapePsSingle(item.stagedPath)}' -Destination '${escapePsSingle(item.targetPath)}' -Force`
+      );
+    }
     const scriptContent = [
       "$ErrorActionPreference = 'Stop'",
       `$errFile = '${escapePsSingle(errLogPath)}'`,
@@ -130,6 +154,7 @@ export function buildElevationArtifacts(platform: NodeJS.Platform, plan: Elevati
       '  }',
       `  if (Test-Path -LiteralPath '${dMain}') { Set-ItemProperty -LiteralPath '${dMain}' -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue }`,
       `  Copy-Item -LiteralPath '${sMain}' -Destination '${dMain}' -Force`,
+      ...extraCopies,
       '} catch {',
       '  try { [System.IO.File]::WriteAllText($errFile, $_.Exception.Message, [System.Text.Encoding]::UTF8) } catch {}',
       '  exit 1',
@@ -151,7 +176,12 @@ export function buildElevationArtifacts(platform: NodeJS.Platform, plan: Elevati
   const scriptPath = path.join(scriptDir, 'elevate-copy.sh');
   const lines = ['#!/bin/sh', 'set -e'];
   if (plan.stagedOriginPath && plan.originPath) lines.push(`cp -f '${escapeShSingle(plan.stagedOriginPath)}' '${escapeShSingle(plan.originPath)}'`);
-  lines.push(`cp -f '${escapeShSingle(plan.stagedMainPath)}' '${escapeShSingle(plan.mainJsPath)}'`, '');
+  lines.push(`cp -f '${escapeShSingle(plan.stagedMainPath)}' '${escapeShSingle(plan.mainJsPath)}'`);
+  for (const item of plan.companionCopies || []) {
+    if (item.stagedOriginPath && item.originPath) lines.push(`cp -f '${escapeShSingle(item.stagedOriginPath)}' '${escapeShSingle(item.originPath)}'`);
+    lines.push(`cp -f '${escapeShSingle(item.stagedPath)}' '${escapeShSingle(item.targetPath)}'`);
+  }
+  lines.push('');
   const scriptContent = lines.join('\n');
   return platform === 'darwin'
     ? { scriptPath, scriptContent, errLogPath, command: 'osascript', commandArgs: ['-e', `do shell script "/bin/sh '${escapeShSingle(scriptPath)}'" with administrator privileges`] }
@@ -225,7 +255,31 @@ export class PatchEngine {
 
     const restored = (content.slice(0, start) + content.slice(start + tail.index))
       .split('globalThis.__cbSession=this;').join('')
-      .split('this.startByokWatcher();').join('');
+      .split('this.startByokWatcher();').join('')
+      .replace(/\/\*__BYOK_AE_S__\*\/[\s\S]*?\/\*__BYOK_AE_E__\*\//g, (m) => {
+        const orig = m.match(/\/\*__BYOK_ORIG:([\s\S]*?)__\*\//);
+        return orig ? orig[1] : m;
+      })
+      .replace(/\/\*__BYOK_RP_S__\*\/[\s\S]*?\/\*__BYOK_RP_E__\*\//g, (m) => {
+        const orig = m.match(/\/\*__BYOK_ORIG:([\s\S]*?)__\*\//);
+        return orig ? orig[1] : m;
+      })
+      .replace(/\/\*__BYOK_PG_S__\*\/[\s\S]*?\/\*__BYOK_PG_E__\*\//g, (m) => {
+        const orig = m.match(/\/\*__BYOK_ORIG:([\s\S]*?)__\*\//);
+        return orig ? orig[1] : m;
+      })
+      .replace(/\/\*__BYOK_TS_S__\*\/[\s\S]*?\/\*__BYOK_TS_E__\*\//g, (m) => {
+        const orig = m.match(/\/\*__BYOK_ORIG:([\s\S]*?)__\*\//);
+        return orig ? orig[1] : m;
+      })
+      .replace(/\/\*__BYOK_AR_S__\*\/[\s\S]*?\/\*__BYOK_AR_E__\*\//g, (m) => {
+        const orig = m.match(/\/\*__BYOK_ORIG:([\s\S]*?)__\*\//);
+        return orig ? orig[1] : m;
+      })
+      .replace(/\/\*__BYOK_SP_S__\*\/[\s\S]*?\/\*__BYOK_SP_E__\*\//g, (m) => {
+        const orig = m.match(/\/\*__BYOK_ORIG:([\s\S]*?)__\*\//);
+        return orig ? orig[1] : m;
+      });
 
     if (this.hasInjectedPatch(restored) || !this.resolveSessionClassAnchor(restored)) return null;
     if ((restored.match(RESTORE_SIG_RE) || []).length !== 1) return null;
@@ -421,6 +475,44 @@ export class PatchEngine {
 
     if ((src.match(BOOT_ANCHOR_RE) || []).length !== 1) return patchFail(mainPath, t('sw.anchorRestoreMissing'), 'WATCHER_BOOT_ANCHOR_MISSING');
     src = src.replace(BOOT_ANCHOR_RE, (m0) => m0 + 'this.startByokWatcher();');
+
+    // 5.x 可选原地热切守卫：同域同租户热切时不自增 authorityEpoch、不重启 ReadPlane 本地历史 worker（旧版/合成宿主无匹配时静默跳过，不污染 skipNotes）
+    if (AUTH_EPOCH_5X_RE.test(src)) {
+      src = src.replace(AUTH_EPOCH_5X_RE, (full, pre, sessVar, bVar, nVar, aVar) => {
+        const origTail = `${bVar}!==${nVar}&&(${nVar}=${bVar},${aVar}++,this.currentNativeChatAuthorityEpoch=${aVar});`;
+        return `${pre}/*__BYOK_AE_S__*//*__BYOK_ORIG:${origTail}__*/${bVar}!==${nVar}&&(globalThis.__byokIsInPlace?.(${sessVar})?(${nVar}=${bVar}):(${nVar}=${bVar},${aVar}++,this.currentNativeChatAuthorityEpoch=${aVar}));/*__BYOK_AE_E__*/`;
+      });
+    }
+    if (READ_PLANE_5X_RE.test(src)) {
+      src = src.replace(READ_PLANE_5X_RE, (full, pre, sessVar, curVar, prevVar, resetExpr) => {
+        const origTail = `${curVar}!==${prevVar}&&(${prevVar}=${curVar},${resetExpr})})`;
+        return `${pre}/*__BYOK_RP_S__*//*__BYOK_ORIG:${origTail}__*/${curVar}!==${prevVar}&&(globalThis.__byokIsInPlace?.(${sessVar})?(${prevVar}=${curVar}):(${prevVar}=${curVar},${resetExpr}))})/*__BYOK_RP_E__*/`;
+      });
+    }
+    if (PRINCIPAL_GUARD_5X_RE.test(src)) {
+      src = src.replace(PRINCIPAL_GUARD_5X_RE, (full, pre, eVar, tVar, condExpr, post) => {
+        return `${pre}/*__BYOK_PG_S__*//*__BYOK_ORIG:${condExpr}__*/${condExpr}&&!(globalThis.__byokInPlace&&Date.now()<=globalThis.__byokInPlace.until&&${eVar}.userId===globalThis.__byokInPlace.uid)/*__BYOK_PG_E__*/${post}`;
+      });
+    }
+    // 5.x 防吊销加固（全可选语义守卫，老版/合成宿主静默跳过）：
+    // (a) AuthMainService.doRefreshSession 刷新成功后原子回推最新 RT/AT 至 byok-token-sync.json，消除双端脑裂
+    if (REFRESH_SYNC_5X_RE.test(src)) {
+      src = src.replace(REFRESH_SYNC_5X_RE, (_full, pre, nVar, post) => {
+        return `${pre}/*__BYOK_TS_S__*//*__BYOK_ORIG:${post}__*/this.__byokWriteTokenSync?.(${nVar}),${post}/*__BYOK_TS_E__*/`;
+      });
+    }
+    // (b) authResumeRefresh：expiresAt 尚余 >24h 时抑制休眠唤醒 5 分钟无意义强刷，避免白白消耗一次性 RT
+    if (RESUME_REFRESH_5X_RE.test(src)) {
+      src = src.replace(RESUME_REFRESH_5X_RE, (_full, pre, _eVar, tVar, iVar, _rVar, condExpr, post) => {
+        return `${pre}/*__BYOK_AR_S__*//*__BYOK_ORIG:${condExpr}__*/(${iVar}<=0||${iVar}-${tVar}<=864e5)&&${condExpr}/*__BYOK_AR_E__*/${post}`;
+      });
+    }
+    // (c) sessionPresence：BYOK 热切防抖窗口内延迟 45s 上报 sessions/report，降低高频切号同设备指纹上报频率
+    if (SESSION_PRESENCE_5X_RE.test(src)) {
+      src = src.replace(SESSION_PRESENCE_5X_RE, (_full, pre, delayExpr, post) => {
+        return `${pre}/*__BYOK_SP_S__*//*__BYOK_ORIG:${delayExpr}__*/(globalThis.__byokInPlace&&Date.now()<=globalThis.__byokInPlace.until?45e3:(${delayExpr}))/*__BYOK_SP_E__*/${post}`;
+      });
+    }
     return { patchedSrc: src, skipNotes };
   }
 
@@ -475,18 +567,47 @@ export class PatchEngine {
     } catch { /* ignore stat error */ }
   }
 
-  /** 检查并自愈 main.js Patch v5（命中健康 stat 缓存免读盘瞬返，否则单次读盘复用内容） */
+  private validateTextForCompanion(src: string, filePath: string): SyntaxCheckResult {
+    const inProc = this.validateSyntaxInProcess(src, filePath);
+    if (inProc) return inProc;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'buddyrelay-comp-'));
+    const ext = path.extname(filePath) || '.js';
+    const tmpFile = path.join(tmpDir, `check${ext === '.js' ? '.mjs' : ext}`);
+    try {
+      fs.writeFileSync(tmpFile, src, 'utf8');
+      return this.validateSyntaxWithSubprocess(tmpFile);
+    } catch (err: any) {
+      return { valid: false, reason: 'syntax', error: err?.message || String(err) };
+    } finally {
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
+
+  public checkCompanionStatus(targetPath?: string): { detected: number; active: number; details: string[] } {
+    const mainPath = targetPath || this.locateMainJs();
+    return mainPath ? checkCompanionPatches(mainPath) : { detected: 0, active: 0, details: [] };
+  }
+
+  /** 检查并自愈 main.js Patch v5 + 5.x 配套热换凭证补丁（命中健康 stat 缓存免读盘瞬返） */
   public healPatch(targetPath?: string): PatchApplyResult {
     const mainPath = targetPath || this.locateMainJs();
     if (!mainPath || !fs.existsSync(mainPath)) return patchFail(mainPath || '', t('sw.cannotLocate'), 'MAIN_JS_NOT_FOUND');
 
     const originPath = `${mainPath}.byok-origin`;
+    const runCompanionHeal = (stageRoot?: string) =>
+      healCompanionPatches(mainPath, (src, fp) => this.validateTextForCompanion(src, fp), stageRoot);
+
     let mainStatSig = '';
     try {
       const st = fs.statSync(mainPath);
       mainStatSig = `${st.size}:${st.mtimeMs}`;
       if (PatchEngine._healthyPatchStatCache.get(mainPath) === mainStatSig) {
-        return { success: true, mainJsPath: mainPath, backupCreated: fs.existsSync(originPath), repatched: false, message: t('sw.patchHealthy') };
+        const comp = runCompanionHeal();
+        return {
+          success: true, mainJsPath: mainPath, backupCreated: fs.existsSync(originPath),
+          repatched: comp.repatchedCount > 0, companionSummary: comp,
+          message: comp.repatchedCount > 0 ? t('sw.patchDone') : t('sw.patchHealthy')
+        };
       }
     } catch { /* fall through */ }
 
@@ -500,9 +621,11 @@ export class PatchEngine {
           PatchEngine._cacheValidFileStat(mainPath, mainStatSig);
           PatchEngine._cacheHealthyPatchStat(mainPath, mainStatSig);
         }
+        const comp = runCompanionHeal();
         return {
-          success: true, mainJsPath: mainPath, backupCreated: fs.existsSync(originPath), repatched: false,
-          message: syntaxCheck.valid ? t('sw.patchHealthy') : t('sw.patchHealthyNoCheck'),
+          success: true, mainJsPath: mainPath, backupCreated: fs.existsSync(originPath),
+          repatched: comp.repatchedCount > 0, companionSummary: comp,
+          message: comp.repatchedCount > 0 ? t('sw.patchDone') : (syntaxCheck.valid ? t('sw.patchHealthy') : t('sw.patchHealthyNoCheck')),
           detail: syntaxCheck.valid ? undefined : syntaxCheck.error
         };
       }
@@ -515,20 +638,29 @@ export class PatchEngine {
     const syntaxErr = this.validateSourceInTemp(transformed.patchedSrc, mainPath, false);
     if (syntaxErr) return syntaxErr;
     const writeErr = this.commitOrStage(mainPath, originPath, loaded.originToWrite, transformed.patchedSrc, loaded.backupCreated, loaded.originExisted);
-    if (writeErr) return writeErr;
+    if (writeErr) {
+      if (writeErr.needsElevation && writeErr.elevationPlan) {
+        const comp = runCompanionHeal(path.dirname(writeErr.elevationPlan.stagedMainPath));
+        if (comp.needsElevationItems.length > 0) writeErr.elevationPlan.companionCopies = comp.needsElevationItems;
+        writeErr.companionSummary = comp;
+      }
+      return writeErr;
+    }
+    const comp = runCompanionHeal();
     PatchEngine._cacheValidFileStat(mainPath);
     PatchEngine._cacheHealthyPatchStat(mainPath);
 
     return {
-      success: true, mainJsPath: mainPath, backupCreated: loaded.backupCreated, repatched: true,
+      success: true, mainJsPath: mainPath, backupCreated: loaded.backupCreated, repatched: true, companionSummary: comp,
       message: transformed.skipNotes.length > 0 ? `${t('sw.patchDone')} ${transformed.skipNotes.join(' ')}` : t('sw.patchDone')
     };
   }
 
-  /** 从 .byok-origin 备份或剥离注入体还原干净 main.js */
+  /** 从 .byok-origin 备份或剥离注入体还原干净 main.js（同步还原 5.x 配套热切文件） */
   public restoreOriginal(targetPath?: string): PatchApplyResult {
     const mainPath = targetPath || this.locateMainJs();
     if (!mainPath || !fs.existsSync(mainPath)) return patchFail(mainPath || '', t('sw.cannotLocate'), 'MAIN_JS_NOT_FOUND');
+    restoreCompanionPatches(mainPath);
     const originPath = `${mainPath}.byok-origin`;
     const originExisted = fs.existsSync(originPath);
     let content: string;
@@ -587,10 +719,22 @@ export class PatchEngine {
       const actualBytes = fs.readFileSync(plan.mainJsPath);
       const patchedCheck = this.checkPatch(plan.mainJsPath);
       const originReady = !plan.stagedOriginPath || !plan.originPath || fs.existsSync(plan.originPath);
-      if (Buffer.compare(actualBytes, expectedBytes) !== 0 || !patchedCheck.isPatched || !originReady) {
+      let companionOk = true;
+      let companionDetail = '';
+      for (const item of plan.companionCopies || []) {
+        const exp = fs.readFileSync(item.stagedPath);
+        const act = fs.readFileSync(item.targetPath);
+        const itemOriginOk = !item.stagedOriginPath || !item.originPath || fs.existsSync(item.originPath);
+        if (Buffer.compare(act, exp) !== 0 || !itemOriginOk) {
+          companionOk = false;
+          companionDetail = `companion(${item.id}): byteMatch=${Buffer.compare(act, exp) === 0}, originReady=${itemOriginOk}`;
+          break;
+        }
+      }
+      if (Buffer.compare(actualBytes, expectedBytes) !== 0 || !patchedCheck.isPatched || !originReady || !companionOk) {
         return elevateFail(
           plan.mainJsPath, t('sw.elevateVerifyFailed'), 'ELEVATION_VERIFY_FAILED',
-          `byteMatch=${Buffer.compare(actualBytes, expectedBytes) === 0}, isPatched=${patchedCheck.isPatched}, originReady=${originReady}`
+          `byteMatch=${Buffer.compare(actualBytes, expectedBytes) === 0}, isPatched=${patchedCheck.isPatched}, originReady=${originReady}${companionDetail ? ', ' + companionDetail : ''}`
         );
       }
     } catch (err: any) {
@@ -599,6 +743,11 @@ export class PatchEngine {
 
     for (const f of [plan.stagedMainPath, plan.stagedOriginPath]) {
       if (f) try { fs.unlinkSync(f); } catch { /* ignore */ }
+    }
+    for (const item of plan.companionCopies || []) {
+      for (const f of [item.stagedPath, item.stagedOriginPath]) {
+        if (f) try { fs.unlinkSync(f); } catch { /* ignore */ }
+      }
     }
     return { success: true, mainJsPath: plan.mainJsPath, message: t('sw.elevateSuccess') };
   }

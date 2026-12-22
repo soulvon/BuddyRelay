@@ -186,6 +186,32 @@ async function main() {
     const summary3 = await ledger2.getSummary(true);
     check('CLI JSONL 追加后增量重扫立即捕获新 1300 tokens', summary3.bySource.cli.calls === 2 && summary3.bySource.cli.total === 7000, JSON.stringify(summary3.bySource.cli));
 
+    // [3b] CodeBuddy 5.1.0 worker 日志时间轴精准归属 JSONL 至 perAccount[uid] + source=ide
+    const v51WinDir = path.join(hostLogRoot, '20261123T090000', 'window1');
+    fs.mkdirSync(v51WinDir, { recursive: true });
+    const v51Sid = 'a1b2c3d4-e5f6-4789-9abc-def012345678';
+    const v51ProvisionTs = new Date(NOW_MS - 120_000);
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const localStamp = `${v51ProvisionTs.getFullYear()}-${pad2(v51ProvisionTs.getMonth() + 1)}-${pad2(v51ProvisionTs.getDate())} ${pad2(v51ProvisionTs.getHours())}:${pad2(v51ProvisionTs.getMinutes())}:${pad2(v51ProvisionTs.getSeconds())}.000`;
+    fs.writeFileSync(path.join(v51WinDir, 'codebuddyNativeChatWorker.log'), [
+      `${localStamp} [info] [runtime] [AgentHarnessHost] account/provision state=authenticated uid=${UID_B}`,
+      `${localStamp} [info] [harness] session/set_config_option model=deepseek-v4.1-flash session=${v51Sid}`
+    ].join('\n'), 'utf8');
+    fs.writeFileSync(path.join(cliDir, `${v51Sid}.jsonl`), JSON.stringify({
+      timestamp: NOW_MS - 30_000,
+      providerData: {
+        model: 'deepseek-v4.1-flash',
+        messageId: 'v51-msg-1',
+        rawUsage: { input_tokens: 10000, output_tokens: 500, total_tokens: 10500, cached_tokens: 8000 }
+      }
+    }) + '\n', 'utf8');
+    const summaryV51 = await ledger2.getSummary(true);
+    check(
+      '5.1.0 JSONL 按 worker account/provision + sessionId 精确归属至 UID_B 并归类为 ide（纯 CLI sess.jsonl 仍保持 unattributed）',
+      Boolean(summaryV51.perAccount[UID_B]?.todayTokens === 10500 && summaryV51.bySource.ide.calls === 4 && summaryV51.bySource.cli.calls === 2),
+      JSON.stringify({ accB: summaryV51.perAccount[UID_B], bySource: summaryV51.bySource })
+    );
+
     // [4] 损坏缓存熔断拒写保护
     console.log('\n[4/5] 损坏缓存熔断拒写保护测试');
     const corruptCacheFile = path.join(tmpDir, 'corrupt-cache.json');
@@ -199,7 +225,7 @@ async function main() {
       nowProvider: () => NOW_MS
     });
     const summaryCorrupt = await corruptLedger.getSummary(true);
-    check('缓存损坏时仍能在内存中扫描返回正确统计且标注 cacheHealthy=false', summaryCorrupt.cacheHealthy === false && summaryCorrupt.totalCalls === 6);
+    check('缓存损坏时仍能在内存中扫描返回正确统计且标注 cacheHealthy=false', summaryCorrupt.cacheHealthy === false && summaryCorrupt.totalCalls === 7);
     check('损坏缓存拒写保护：磁盘原损坏文件未被覆写', fs.readFileSync(corruptCacheFile, 'utf8') === brokenRaw);
 
     // [5] Watcher + SidebarProvider + StatusBarManager 集成测试

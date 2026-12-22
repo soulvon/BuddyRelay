@@ -527,7 +527,9 @@ export class AccountStore extends EventEmitter {
     if (existing.status === 'disabled') mergedStatus = 'disabled';
     else if (existing.status === 'active') mergedStatus = acc.status === 'disabled' || acc.status === 'expired' ? acc.status : 'active';
     else if (existing.status === 'expired') {
-      mergedStatus = Boolean(acc.accessToken && (!acc.expiresAt || acc.expiresAt > Date.now())) ? 'idle' : (acc.status || 'expired');
+      const tokenReplaced = Boolean(acc.accessToken && acc.accessToken !== existing.accessToken);
+      const validExpiry = !acc.expiresAt || acc.expiresAt > Date.now();
+      mergedStatus = (tokenReplaced && validExpiry) ? (acc.status === 'active' ? 'active' : 'idle') : 'expired';
     }
     return {
       ...existing, ...acc,

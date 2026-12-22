@@ -73,7 +73,7 @@ gate('会话 markdown 复述行不得误判', mc.parseErrorLine(pollutedMd) === 
 const pollutedLevel = '2026-11-05 19:30:00.000 [info] [ResultHandler.handleError] errorMessage {"error":{"code":6004,"message":"将在 2026-11-05 22:48:00 UTC+8 重置","model":"x"}}';
 gate('非 [error] 级别的同构行不得误判', mc.parseErrorLine(pollutedLevel) === null);
 
-const UID = '883ad9d4-211e-4214-afeb-4d123d11b0f4';
+const UID = '11111111-1111-4111-8111-111111111111';
 gate('从 identity 行提取账号 uid', mc.extractUid(`identity={"uid":"${UID}","tenant_id":"personal"}`) === UID);
 gate('从 currentUid 行提取账号 uid', mc.extractUid(`Pushing config to all targets, currentUid: ${UID}, instance: snzg2n`) === UID);
 gate('无账号信息的行返回空串', mc.extractUid('[info] [MsgCenter] status=200') === '');
@@ -167,7 +167,92 @@ try {
     Boolean(saved.byUid[UID]?.['deepseek-v4.1-flash'] && rateLimits.length === 1 && rateLimits[0].model === 'deepseek-v4.1-flash'),
     JSON.stringify({ saved: saved.byUid, rateLimits })
   );
+
+  // ── CodeBuddy 5.1.0 agent-harness + worker 新版日志格式回归断言 ──
+  const cfgModel = mc.extractV5SessionModel('2026-12-22 15:29:57.036 [info] [harness] session/set_config_option model=deepseek-v4.1-flash session=conv-510-a');
+  gate('5.1.0 session/set_config_option 精准提取 model 与 session', Boolean(cfgModel && cfgModel.conversationId === 'conv-510-a' && cfgModel.modelId === 'deepseek-v4.1-flash'), JSON.stringify(cfgModel));
+
+  gate('5.1.0 脏模型展示名守卫拦截 code=-32602 并放行正常名称', !mc.isValidModelDisplayName('code=-32602') && !mc.isValidModelDisplayName('error=500') && mc.isValidModelDisplayName('Deepseek-V4-Flash'));
+  watcher.processLine(fakeLog, '2026-12-22 15:29:58.000 [error] model=deepseek-v4-flash (code=-32602)', true);
+  gate('5.1.0 learnModelName 拒绝将 code=-32602 写入 modelNames', mc.loadCooldownEvents().modelNames['deepseek-v4-flash'] !== 'code=-32602', JSON.stringify(mc.loadCooldownEvents().modelNames));
+
+  // 5.1.0 worker code=6004 行不带重置时刻：立即触发 rate_limit_6004 quotaHint 强刷 API，绝不因缺 resetAt 静默失效
+  const workerLog = path.join(tmpRoot, 'codebuddyNativeChatWorker.log');
+  watcher.processLine(workerLog, `2026-12-22 15:20:00.000 [info] [runtime] [AgentHarnessHost] account/provision state=authenticated uid=${UID}`, false);
+  watcher.processLine(workerLog, '2026-12-22 15:20:01.000 [info] [harness] session/set_config_option model=hy4flash-free session=conv-510-free', false);
+  watcher.processLine(workerLog, `${nowStamp} [warning] [runtime] WARN prompt finished with error stopReason=error conversation=conv-510-free request=req-510-6004 code=6004`, true);
+  gate('5.1.0 worker code=6004 立即触发 rate_limit_6004 紧急 quotaHint', quotaHints.includes('rate_limit_6004'), quotaHints.join(','));
+
+  // 5.1.0 agent-harness 日志（~/.codebuddy/logs/YYYY-MM-DD/*.log）联立解析 429 每日限量 + 精确重置时间
+  const harnessLog = path.join(tmpRoot, 'one__harness.log');
+  const nowSlash = `${nowLocal.getFullYear()}/${pad(nowLocal.getMonth() + 1)}/${pad(nowLocal.getDate())} ${pad(nowLocal.getHours())}:${pad(nowLocal.getMinutes())}:${pad(nowLocal.getSeconds())}.200`;
+  watcher.processLine(
+    harnessLog,
+    `[${nowSlash}] [Error] [pid=27872] ${JSON.stringify({ model: 'glm-5.3', http_status_code: 429, error_category: 'quota', error_subcategory: 'quota_token_limit', event_name: 'agent.model_call.completed', result: 'failed', conversation_id: 'conv-510-h', conversation_request_id: 'req-510-h429' })}`,
+    true
+  );
+  watcher.processLine(
+    harnessLog,
+    `[${nowSlash}] [Info] [pid=27872] [AgentService] stream loop failed: 429 您的使用量已超出频率限制，将在 ${futureStr} 重置，您也可以切换其他模型继续使用。 (req-510-h429/conv-510-h)`,
+    true
+  );
+  const saved510 = mc.loadCooldownEvents();
+  gate(
+    '5.1.0 agent-harness 429 日志联立写入 byUid[uid][glm-5.3] 并触发 rateLimit 联动切号',
+    Boolean(saved510.byUid[UID]?.['glm-5.3'] && rateLimits.some((r) => r.model === 'glm-5.3' && r.uid === UID) && quotaHints.includes('rate_limit_hit')),
+    JSON.stringify({ saved: saved510.byUid[UID], rateLimits, quotaHints })
+  );
+
   watcher.stop();
+
+  // ── 5.1.0 真实事故回归：跨版旧日志(Intl)不得覆盖当前 UID，且撞 429 后立即切号重启仍须按 hitAt 时间轴精准归属原撞限账号 ──
+  const timelineTmp = path.join(tmpRoot, 'timeline-attribution');
+  const cnLogs = path.join(timelineTmp, 'logs-cn');
+  const intlLogs = path.join(timelineTmp, 'logs-intl');
+  const harnessDir = path.join(timelineTmp, 'harness-logs');
+  const uidAccA = 'aaaa1111-1111-4111-8111-111111111111';
+  const uidAccB = 'bbbb2222-2222-4222-8222-222222222222';
+  const uidOldIntl = 'cccc3333-3333-4333-8333-333333333333';
+  const fmtLocal = (ms, sep = '-') => {
+    const d = new Date(ms);
+    return `${d.getFullYear()}${sep}${pad(d.getMonth() + 1)}${sep}${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.100`;
+  };
+  const nowBase = Date.now();
+  const tProvisionA = nowBase - 120_000;
+  const tHit429 = nowBase - 60_000;
+  const tSwitchToB = nowBase - 10_000;
+  const todayStr = `${new Date(nowBase).getFullYear()}-${pad(new Date(nowBase).getMonth() + 1)}-${pad(new Date(nowBase).getDate())}`;
+
+  // 2 个月前旧版国际日志（曾经导致 lastKnownUid 被覆盖为旧国际号）
+  const oldIntlDir = path.join(intlLogs, '20261029T215305', 'window1', 'exthost', 'Tencent-Cloud.coding-copilot');
+  fs.mkdirSync(oldIntlDir, { recursive: true });
+  fs.writeFileSync(path.join(oldIntlDir, 'copilot.log'), `2026-10-29 21:53:10.000 [info] identity={"uid":"${uidOldIntl}","tenant_id":"personal"}\n`, 'utf8');
+
+  // 国内版 5.1.0 旧会话(tProvisionA 使用 账号A) + 新会话(tSwitchToB 切到 账号B)
+  const cnSess1 = path.join(cnLogs, '20261222T144219', 'window1');
+  const cnSess2 = path.join(cnLogs, '20261222T162907');
+  fs.mkdirSync(cnSess1, { recursive: true });
+  fs.mkdirSync(cnSess2, { recursive: true });
+  fs.writeFileSync(path.join(cnSess1, 'codebuddyNativeChatWorker.log'), `${fmtLocal(tProvisionA)} [info] [runtime] [AgentHarnessHost] account/provision state=authenticated uid=${uidAccA}\n`, 'utf8');
+  fs.writeFileSync(path.join(cnSess2, 'main.log'), `${fmtLocal(tSwitchToB)} [info] [BYOK-SWITCH] switched to uid=${uidAccB} (inPlace)\n`, 'utf8');
+
+  // agent-harness 在 tHit429（账号A 在用期间、切去 账号B 前 50 秒）撞 429
+  const harnessDay = path.join(harnessDir, todayStr);
+  fs.mkdirSync(harnessDay, { recursive: true });
+  fs.writeFileSync(path.join(harnessDay, 'one__test.log'), [
+    `[${fmtLocal(tHit429, '/')}] [Error] [pid=49408] ${JSON.stringify({ model: 'deepseek-v4.1-flash', http_status_code: 429, error_category: 'quota', error_subcategory: 'quota_token_limit', event_name: 'agent.model_call.completed', result: 'failed', conversation_id: 'conv-real-1', conversation_request_id: 'req-acc-a-429' })}`,
+    `[${fmtLocal(tHit429, '/')}] [Info] [pid=49408] [AgentService] stream loop failed: 429 您的使用量已超出频率限制，将在 ${futureStr} 重置，您也可以切换其他模型继续使用。 (req-acc-a-429/conv-real-1)`
+  ].join('\n') + '\n', 'utf8');
+
+  const timelineWatcher = new mc.CooldownLogWatcher({ hostLogDirs: [cnLogs, intlLogs], harnessLogsDir: harnessDir });
+  timelineWatcher.start();
+  const savedTimeline = mc.loadCooldownEvents();
+  gate(
+    '5.1.0 跨版旧日志隔离 + hitAt 时间轴精准归属：撞 429 后切号重启仍精准记在原撞限账号(账号A)，绝不误挂旧国际号或切后新号(账号B)',
+    Boolean(savedTimeline.byUid[uidAccA]?.['deepseek-v4.1-flash'] && !savedTimeline.byUid[uidOldIntl] && !savedTimeline.byUid[uidAccB]),
+    JSON.stringify(savedTimeline.byUid)
+  );
+  timelineWatcher.stop();
 } finally {
   PATHS.COOLDOWN_EVENTS_FILE = origCooldownFile;
   try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* ignore */ }

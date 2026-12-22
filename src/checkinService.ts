@@ -1,7 +1,7 @@
 import { API_ENDPOINTS, getCodeBuddyBaseUrl } from './constants';
 import { httpRequest } from './httpClient';
 import { CodeBuddyAccount, AccountStore } from './accountStore';
-import { OAuthService } from './oauthService';
+import { OAuthService, isAuthRefreshPermanentRejection } from './oauthService';
 import { t } from './i18n';
 import {
   buildAuthHeaders,
@@ -81,14 +81,27 @@ export class CheckinService {
     return { base: t('pkg.base'), activity: t('pkg.activity'), enterprise: t('pkg.enterpriseQuota') };
   }
 
-  /** 使用 refreshToken 续期并写回 Store；原状态为 expired 自动恢复为 idle */
+  public isRefreshTokenRejected(refreshToken?: string): boolean {
+    const oauth = this.getOAuthService();
+    return typeof (oauth as any).isRefreshTokenRejected === 'function' && (oauth as any).isRefreshTokenRejected(refreshToken);
+  }
+
+  /** 使用 refreshToken 续期并写回 Store；原状态为 expired 自动恢复为 idle（走跨窗互斥锁与拒签黑名单） */
   public async tryRefreshAccountToken(account: CodeBuddyAccount, store?: AccountStore): Promise<CodeBuddyAccount | null> {
     if (!account.refreshToken) return null;
+    const oauth = this.getOAuthService();
+    if (typeof (oauth as any).isRefreshTokenRejected === 'function' && (oauth as any).isRefreshTokenRejected(account.refreshToken)) {
+      if (store && typeof store.updateStatus === 'function' && account.status !== 'expired') {
+        await store.updateStatus(account.id, 'expired').catch(() => {});
+      }
+      return null;
+    }
     try {
       const domainArg = this.baseUrl !== API_ENDPOINTS.CODEBUDDY_CN_BASE ? this.baseUrl : account.domain;
-      const refreshed = await this.getOAuthService().refreshAccessToken(
-        account.refreshToken, domainArg, extractEnterpriseInfo(account).enterpriseId || undefined
-      );
+      const entId = extractEnterpriseInfo(account).enterpriseId || undefined;
+      const refreshed = typeof (oauth as any).refreshAccountWithLock === 'function'
+        ? await (oauth as any).refreshAccountWithLock(account, store, { domain: domainArg, enterpriseId: entId })
+        : await oauth.refreshAccessToken(account.refreshToken, domainArg, entId);
       if (!refreshed?.accessToken) return null;
       const tokenPatch: Partial<Omit<CodeBuddyAccount, 'id'>> = {
         accessToken: refreshed.accessToken,
@@ -102,7 +115,12 @@ export class CheckinService {
         else await this.persistCheckedFields(store, account, tokenPatch);
       }
       return updated;
-    } catch { return null; }
+    } catch (err: any) {
+      if (isAuthRefreshPermanentRejection(err) && store && typeof store.updateStatus === 'function') {
+        await store.updateStatus(account.id, 'expired').catch(() => {});
+      }
+      return null;
+    }
   }
 
   /** 从 /v2/plugin/accounts 探测历史存量账号绑定的企业租户身份（显式个人号跳过防串企） */
@@ -434,8 +452,10 @@ export class CheckinService {
   ): Promise<BatchSyncReport> {
     const report: BatchSyncReport = { total: accounts.length, synced: 0, skipped: 0, failed: 0, errors: [] };
     const eligible: CodeBuddyAccount[] = [];
+    const oauth = this.getOAuthService();
+    const isRejected = (rt?: string) => typeof (oauth as any).isRefreshTokenRejected === 'function' && (oauth as any).isRefreshTokenRejected(rt);
     for (const acc of accounts) {
-      if (acc.status === 'disabled' || (acc.status === 'expired' && !acc.refreshToken)) report.skipped++;
+      if (acc.status === 'disabled' || (acc.status === 'expired' && (!acc.refreshToken || isRejected(acc.refreshToken)))) report.skipped++;
       else eligible.push(acc);
     }
 

@@ -8,6 +8,7 @@ import { CooldownLogWatcher } from './cooldownLogWatcher';
 import { ModelQuotaService } from './modelQuotaService';
 import { UsageTracker } from './usageTracker';
 import { TokenLedger } from './tokenLedger';
+import { HostTokenSyncWatcher } from './hostTokenSync';
 import { acquireLock, tryClaimSchedulerLeader, releaseSchedulerLeader } from './accountLock';
 import { checkForUpdates } from './updater';
 import { formatAccountLabel } from './importExportService';
@@ -32,6 +33,7 @@ export class SchedulerCoordinator implements vscode.Disposable {
   private quotaRefreshTimer: NodeJS.Timeout | null = null;
   private tokenRefreshTimer: NodeJS.Timeout | null = null;
   private modelQuotaHintTimer: NodeJS.Timeout | null = null;
+  private hostTokenSyncWatcher: HostTokenSyncWatcher | null = null;
   private lastModelQuotaHintSync = new Map<string, number>();
   private cleanups: Array<() => void> = [];
   private started = false;
@@ -66,7 +68,13 @@ export class SchedulerCoordinator implements vscode.Disposable {
     this.bindEvent<RotationEvent>(autoSwitcher, 'rotation', (ev) => {
       if (ev?.toUid) acquireLock(ev.toUid);
       if (vscode.workspace.getConfiguration('buddyRelay').get<boolean>('autoSwitch.notifyOnSwitch', true)) {
-        const reason = ev.reason === 'rate_limited_429' ? t('msg.rotate429') : ev.reason === 'quota_exhausted' ? t('msg.rotateQuota') : t('msg.rotateSchedule');
+        const reason = ev.reason === 'rate_limited_429'
+          ? t('msg.rotate429')
+          : ev.reason === 'quota_exhausted'
+            ? t('msg.rotateQuota')
+            : ev.reason === 'token_expired'
+              ? t('msg.rotateExpired')
+              : t('msg.rotateSchedule');
         this.deps.onNotify('success', t('msg.autoRotated', reason, formatAccountLabel(ev.targetAccount, store.getPrivacyMode?.() ?? false)));
       }
       this.deps.onStateUpdated();
@@ -90,6 +98,9 @@ export class SchedulerCoordinator implements vscode.Disposable {
     this.bindEvent<{ uid: string; model: string; resetAt: number }>(cooldownWatcher, 'rateLimit', (ev) => {
       void autoSwitcher.handlePassiveRateLimit(ev.uid, ev.model, ev.resetAt);
     });
+    this.bindEvent<{ uid: string }>(cooldownWatcher, 'authExpired', (ev) => {
+      void autoSwitcher.handlePassiveAuthExpired(ev.uid).finally(() => { if (!this.disposed) this.deps.onStateUpdated(); });
+    });
     this.bindEvent(cooldownWatcher, 'usageLog', () => {
       if (!tokenLedger || this.disposed) return;
       if (this.tokenRefreshTimer) clearTimeout(this.tokenRefreshTimer);
@@ -102,7 +113,7 @@ export class SchedulerCoordinator implements vscode.Disposable {
       if (!modelQuotaService || this.disposed) return;
       const active = store.getActive();
       if (!active || active.status === 'disabled' || (ev?.uid && ev.uid !== active.uid)) return;
-      const isUrgent = ev?.reason === 'execute_error';
+      const isUrgent = ev?.reason === 'execute_error' || ev?.reason === 'rate_limit_6004' || ev?.reason === 'rate_limit_hit';
       if (!isUrgent && Date.now() - (this.lastModelQuotaHintSync.get(active.id) || 0) < 30_000) return;
       if (this.modelQuotaHintTimer) clearTimeout(this.modelQuotaHintTimer);
       this.modelQuotaHintTimer = setTimeout(() => {
@@ -110,10 +121,14 @@ export class SchedulerCoordinator implements vscode.Disposable {
         const target = !this.disposed ? store.getActive() : null;
         if (!target || target.status === 'disabled') return;
         this.lastModelQuotaHintSync.set(target.id, Date.now());
-        void modelQuotaService.syncAccount(target, store, { force: isUrgent }).then((res) => { if (!this.disposed && res.ok) this.deps.onStateUpdated(); }).catch(() => {});
+        void modelQuotaService.syncAccount(target, store, { force: isUrgent }).then((res) => { if (!this.disposed && (res.ok || res.unauthorized)) this.deps.onStateUpdated(); }).catch(() => {});
       }, isUrgent ? 1000 : 1500);
     });
     cooldownWatcher.start();
+    this.hostTokenSyncWatcher = new HostTokenSyncWatcher(store, {}, () => {
+      if (!this.disposed) this.deps.onStateUpdated();
+    });
+    this.hostTokenSyncWatcher.start();
 
     if (tokenLedger) {
       this.startupTimers.push(setTimeout(() => {
@@ -223,6 +238,8 @@ export class SchedulerCoordinator implements vscode.Disposable {
     this.deps.autoSwitcher.setTokenRefreshLeaderCheck(null);
     this.deps.autoSwitcher.stopMonitor();
     this.deps.cooldownWatcher.stop();
+    this.hostTokenSyncWatcher?.dispose();
+    this.hostTokenSyncWatcher = null;
     for (const cleanup of this.cleanups) cleanup();
     this.cleanups = [];
     try { releaseSchedulerLeader(); } catch { /* ignore */ }

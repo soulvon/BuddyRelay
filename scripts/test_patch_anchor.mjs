@@ -446,7 +446,7 @@ async function runTests() {
     '5.0.0 会话钩子精准注入 Kme 而非 28KB 窗内的 Helper 类',
     p11.includes(`Kme=class{constructor(e,t,i){${PATCH_V5.SESSION_HOOK}`) && !p11.includes(`Helper=class{constructor(){${PATCH_V5.SESSION_HOOK}`)
   );
-  check('5.0.0 R7 补丁含 Catalog SQLite 迁移逻辑', p11.includes('UPDATE conversations SET user_id=?') && p11.includes('/*__BYOK_V5_R7__*/'));
+  check('5.0.0 补丁含 Catalog SQLite 迁移逻辑与当前 V5 标记', p11.includes('UPDATE conversations SET user_id=?') && p11.includes(PATCH_V5.V5_MARKER));
   fs.unlinkSync(f11 + '.byok-origin');
   const rest11 = sw.restoreOriginal(f11);
   check('5.0.0 无备份下 stripInjectedPatch 仍能干净还原', rest11.success === true && fs.readFileSync(f11, 'utf8') === synth500, `${rest11.message} / ${rest11.error || ''}`);

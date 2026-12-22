@@ -1,6 +1,10 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { URL } from 'url';
-import { API_ENDPOINTS, DEFAULT_HEADERS, getCodeBuddyBaseUrl } from './constants';
-import { buildEnterpriseHeaders, resolveDomainHost, resolveEnterprisePaymentType } from './domain';
+import { API_ENDPOINTS, DEFAULT_HEADERS, PATHS, getCodeBuddyBaseUrl } from './constants';
+import { atomicWriteJsonSync, readJsonFileSafe, withFileLockSync } from './atomicFile';
+import { buildEnterpriseHeaders, extractEnterpriseInfo, resolveDomainHost, resolveEnterprisePaymentType } from './domain';
+import { computeTokenFingerprint, syncHostTokensToStore } from './hostTokenSync';
 import { httpRequest } from './httpClient';
 import { CodeBuddyAccount, AccountStore } from './accountStore';
 import { t } from './i18n';
@@ -9,6 +13,70 @@ export { httpRequest } from './httpClient';
 
 /** 官方登录轮询的"稍后再试"状态码：11217 等待扫码/确认，12151 等待账号资料就绪（5.0.0 起） */
 const OAUTH_PENDING_CODES = new Set<number>([11217, 12151]);
+const REFRESH_LOCK_TIMEOUT_MS = 12_000;
+const REFRESH_LOCK_STALE_MS = 30_000;
+const MAX_REJECTED_RT_ENTRIES = 128;
+
+export function isAuthRefreshPermanentRejection(err: any): boolean {
+  const status = Number(err?.httpStatus || 0);
+  if (status === 401 || status === 403) return true;
+  if (err?.code === 'OAUTH_REFRESH_REJECTED') {
+    return status !== 429 && (status < 500 || status >= 600);
+  }
+  const msg = String(err?.message || '');
+  return /\b(401|403|12153|invalid_grant|unauthorized|refresh.?token.*(invalid|expired|revoked))\b/i.test(msg);
+}
+
+async function withAsyncFileLock<T>(lockPath: string, fn: () => Promise<T>, timeoutMs: number = REFRESH_LOCK_TIMEOUT_MS): Promise<T> {
+  const dir = path.dirname(lockPath);
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+
+  while (!acquired) {
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), token }), 0, 'utf8');
+      acquired = true;
+    } catch (err: any) {
+      if (err?.code === 'EEXIST') {
+        try {
+          const st = fs.statSync(lockPath);
+          let holderPid = 0;
+          try { holderPid = Number(JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid || 0); } catch { /* ignore */ }
+          let alive = false;
+          if (holderPid > 0) {
+            try { process.kill(holderPid, 0); alive = true; } catch (pe: any) { alive = pe?.code === 'EPERM'; }
+          }
+          if (Date.now() - st.mtimeMs > REFRESH_LOCK_STALE_MS || (holderPid > 0 && !alive)) {
+            try { fs.unlinkSync(lockPath); continue; } catch { /* ignore */ }
+          }
+        } catch (se: any) {
+          if (se?.code === 'ENOENT') continue;
+        }
+      } else if (!['EPERM', 'EBUSY', 'EACCES'].includes(String(err?.code || ''))) {
+        throw err;
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 80));
+    } finally {
+      if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      try {
+        const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (cur?.token === token) fs.unlinkSync(lockPath);
+      } catch { /* ignore */ }
+    }
+  }
+}
 
 export interface OAuthStateResult { state: string; authUrl: string; }
 export interface OAuthTokenData {
@@ -20,12 +88,51 @@ export interface OAuthAccountProfile {
   type?: string; enterpriseId?: string; enterpriseName?: string; uin?: string; [key: string]: any;
 }
 
-/** CodeBuddy 官方 OAuth 认证服务（CN / Intl 动态路由） */
+/** CodeBuddy 官方 OAuth 认证服务（CN / Intl 动态路由 + 一次性 RT 跨窗互斥锁与拒签黑名单） */
 export class OAuthService {
   private baseUrl: string;
+  private rejectedFingerprints = new Set<string>();
+  private inProcessLocks = new Map<string, Promise<unknown>>();
+  private rejectedStorePath: string;
 
-  constructor(baseUrl: string = API_ENDPOINTS.CODEBUDDY_CN_BASE) {
+  constructor(baseUrl: string = API_ENDPOINTS.CODEBUDDY_CN_BASE, options?: { rejectedStorePath?: string }) {
     this.baseUrl = this.normalizeBase(baseUrl);
+    this.rejectedStorePath = options?.rejectedStorePath || path.join(PATHS.RELAY_DIR, 'rejected-rt.json');
+  }
+
+  private readSharedRejectedJtis(): Set<string> {
+    const out = new Set<string>();
+    const res = readJsonFileSafe<{ entries?: Array<{ fp?: string; at?: number }> }>(this.rejectedStorePath);
+    if (res.status === 'ok' && Array.isArray(res.data?.entries)) {
+      for (const e of res.data.entries) if (typeof e?.fp === 'string' && e.fp.startsWith('jti:')) out.add(e.fp);
+    }
+    return out;
+  }
+
+  public isRefreshTokenRejected(refreshToken?: string): boolean {
+    const fp = computeTokenFingerprint(refreshToken);
+    if (!fp) return false;
+    if (this.rejectedFingerprints.has(fp)) return true;
+    if (fp.startsWith('jti:') && this.readSharedRejectedJtis().has(fp)) {
+      this.rejectedFingerprints.add(fp);
+      return true;
+    }
+    return false;
+  }
+
+  public markRefreshTokenRejected(refreshToken?: string): void {
+    const fp = computeTokenFingerprint(refreshToken);
+    if (!fp) return;
+    this.rejectedFingerprints.add(fp);
+    if (!fp.startsWith('jti:')) return;
+    try {
+      withFileLockSync(this.rejectedStorePath, () => {
+        const res = readJsonFileSafe<{ entries?: Array<{ fp: string; at: number }> }>(this.rejectedStorePath);
+        const list = (res.status === 'ok' && Array.isArray(res.data?.entries)) ? res.data.entries.filter((e) => e && typeof e.fp === 'string') : [];
+        if (!list.some((e) => e.fp === fp)) list.push({ fp, at: Date.now() });
+        atomicWriteJsonSync(this.rejectedStorePath, { version: 1, entries: list.slice(-MAX_REJECTED_RT_ENTRIES) }, 0, false);
+      });
+    } catch { /* 持久化失败不阻断主流程 */ }
   }
 
   private normalizeBase(domainOrBaseUrl: string): string {
@@ -138,23 +245,137 @@ export class OAuthService {
     };
   }
 
-  public async refreshAccessToken(refreshToken: string, domain?: string, enterpriseId?: string): Promise<OAuthTokenData> {
+  public async verifyAccessToken(
+    accessToken: string, domain?: string, enterpriseId?: string
+  ): Promise<'valid' | 'unauthorized' | 'transient_error'> {
+    if (!accessToken || !accessToken.trim()) return 'unauthorized';
     const base = this.resolveBaseUrl(domain);
     const dom = resolveDomainHost(domain, base);
+    try {
+      const res = await httpRequest<{ code?: number }>(
+        `${base}${API_ENDPOINTS.OAUTH_ACCOUNTS}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${accessToken}`, 'X-Domain': dom, ...buildEnterpriseHeaders(enterpriseId) },
+          timeout: 3500, retries: 0
+        }
+      );
+      if (res.status === 401 || res.data?.code === 401 || res.data?.code === 10002) return 'unauthorized';
+      if (res.status === 200 && (res.data?.code === 0 || res.data?.code === undefined)) return 'valid';
+      return 'transient_error';
+    } catch {
+      return 'transient_error';
+    }
+  }
+
+  public async refreshAccessToken(refreshToken: string, domain?: string, enterpriseId?: string): Promise<OAuthTokenData> {
+    if (this.isRefreshTokenRejected(refreshToken)) {
+      const err: any = new Error(t('err.oauthRefreshFailed', '{"code":12153,"msg":"refresh token already rejected"}'));
+      err.code = 'OAUTH_REFRESH_REJECTED';
+      err.httpStatus = 401;
+      err.apiCode = 12153;
+      err.alreadyRejected = true;
+      throw err;
+    }
+    const base = this.resolveBaseUrl(domain);
+    const dom = resolveDomainHost(domain, base);
+    // 一次性轮换 RT 严禁 retries > 0：若首次服务端已消费并轮换，重试重放旧 RT 会直接触发 Keycloak Reuse Detection 吊销整条会话家族
     const res = await httpRequest<{ code: number; msg: string; data?: Record<string, any> }>(
       `${base}${API_ENDPOINTS.OAUTH_REFRESH}`,
       {
         method: 'POST',
         headers: { 'X-Refresh-Token': refreshToken, 'X-Auth-Refresh-Source': 'plugin', 'X-Domain': dom, ...buildEnterpriseHeaders(enterpriseId), 'Content-Type': 'application/json' },
-        body: {}, retries: 1
+        body: {}, retries: 0
       }
     );
-    if (res.status !== 200 || res.data?.code !== 0 || !res.data.data) throw new Error(t('err.oauthRefreshFailed', JSON.stringify(res.data)));
+    if (res.status !== 200 || res.data?.code !== 0 || !res.data.data) {
+      const err: any = new Error(t('err.oauthRefreshFailed', JSON.stringify(res.data)));
+      err.code = 'OAUTH_REFRESH_REJECTED';
+      err.httpStatus = res.status;
+      err.apiCode = res.data?.code;
+      if (isAuthRefreshPermanentRejection(err)) this.markRefreshTokenRejected(refreshToken);
+      throw err;
+    }
     const d = res.data.data;
     return {
       accessToken: d.accessToken || d.access_token, refreshToken: d.refreshToken || d.refresh_token || refreshToken,
       tokenType: d.tokenType || 'Bearer', expiresIn: d.expiresIn || 7200, domain: d.domain || dom, ...d
     };
+  }
+
+  /** 跨进程互斥 + 宿主双向同步优先 + 拒签黑名单保护的安全续期（防止多窗口并发消耗一次性 RT） */
+  public async refreshAccountWithLock(
+    account: CodeBuddyAccount,
+    store?: AccountStore,
+    options?: { domain?: string; enterpriseId?: string; minFreshMs?: number; skipHostSync?: boolean }
+  ): Promise<OAuthTokenData> {
+    const uid = String(account.uid || account.id || 'unknown');
+    const entId = options?.enterpriseId !== undefined ? options.enterpriseId : (extractEnterpriseInfo(account).enterpriseId || undefined);
+    const lockKey = `${uid}:${entId || 'personal'}`;
+    const prevLock = this.inProcessLocks.get(lockKey) || Promise.resolve();
+    const minFreshMs = options?.minFreshMs ?? 10 * 60_000;
+
+    const task = prevLock.then(() => {}, () => {}).then(async () => {
+      const safeKey = lockKey.replace(/[^A-Za-z0-9_.-]/g, '_');
+      const lockPath = path.join(PATHS.RELAY_DIR, 'locks', `refresh-${safeKey}.lock`);
+      return withAsyncFileLock(lockPath, async () => {
+        const prevAccess = account.accessToken || '';
+        const prevRefresh = account.refreshToken || (account.authRaw as any)?.refreshToken || '';
+        if (store && !options?.skipHostSync) {
+          await syncHostTokensToStore(store, { isRefreshTokenRejected: (rt) => this.isRefreshTokenRejected(rt) }).catch(() => {});
+        }
+        const latest = store ? (store.get(account.id) || store.get(account.uid)) : undefined;
+        if (latest) {
+          const tokenChanged = Boolean(
+            (latest.accessToken && latest.accessToken !== prevAccess) ||
+            (latest.refreshToken && latest.refreshToken !== prevRefresh)
+          );
+          if (tokenChanged && latest.accessToken && latest.expiresAt && latest.expiresAt > Date.now() + minFreshMs && latest.status !== 'expired') {
+            account.accessToken = latest.accessToken;
+            if (latest.refreshToken) account.refreshToken = latest.refreshToken;
+            account.expiresAt = latest.expiresAt;
+            if (account.status === 'expired') account.status = latest.status;
+            return {
+              accessToken: latest.accessToken,
+              refreshToken: latest.refreshToken,
+              tokenType: latest.tokenType || 'Bearer',
+              expiresIn: Math.max(60, Math.floor((latest.expiresAt - Date.now()) / 1000)),
+              domain: latest.domain
+            };
+          }
+        }
+        const effectiveRt = (latest?.refreshToken || prevRefresh || '').trim();
+        if (!effectiveRt) {
+          const e: any = new Error(t('err.oauthRefreshFailed', 'missing refreshToken'));
+          e.code = 'OAUTH_REFRESH_REJECTED';
+          e.httpStatus = 401;
+          throw e;
+        }
+        const refreshed = await this.refreshAccessToken(effectiveRt, options?.domain ?? account.domain, entId);
+        account.accessToken = refreshed.accessToken;
+        if (refreshed.refreshToken) account.refreshToken = refreshed.refreshToken;
+        account.expiresAt = Date.now() + (refreshed.expiresIn || 7200) * 1000;
+        if (account.authRaw && typeof account.authRaw === 'object') {
+          account.authRaw = {
+            ...account.authRaw,
+            accessToken: account.accessToken,
+            ...(account.refreshToken ? { refreshToken: account.refreshToken } : {}),
+            expiresAt: account.expiresAt
+          };
+        }
+        if (account.status === 'expired') account.status = 'idle';
+        if (store) await store.upsert(account);
+        return refreshed;
+      });
+    });
+
+    const settled = task.then(() => undefined, () => undefined);
+    this.inProcessLocks.set(lockKey, settled);
+    try {
+      return await task;
+    } finally {
+      if (this.inProcessLocks.get(lockKey) === settled) this.inProcessLocks.delete(lockKey);
+    }
   }
 
   public async loginAndSave(

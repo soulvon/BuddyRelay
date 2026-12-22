@@ -1,7 +1,8 @@
 import { EventEmitter } from 'events';
 import { CodeBuddyAccount, AccountStore, resolveAccountDisplayName } from './accountStore';
 import { SeamlessSwitcher, SwitchResult } from './seamlessSwitcher';
-import { OAuthService } from './oauthService';
+import { OAuthService, isAuthRefreshPermanentRejection } from './oauthService';
+import { syncHostTokensToStore } from './hostTokenSync';
 import { httpRequest } from './httpClient';
 import { getOtherLockedUids } from './accountLock';
 import { API_ENDPOINTS, getCodeBuddyBaseUrl } from './constants';
@@ -9,6 +10,7 @@ import { UsageTracker } from './usageTracker';
 import { t } from './i18n';
 import { buildAuthHeaders, extractEnterpriseInfo, isCnAccount, mapWithConcurrency } from './domain';
 import { getVscodeSafe } from './host';
+import { ActiveTurnInfo, WaitTurnIdleOptions, detectActiveTurn, waitForTurnIdle } from './turnActivityDetector';
 
 export type RotationStrategy = 'highest_quota' | 'lru' | 'round_robin' | 'health_priority';
 const VALID_STRATEGIES = new Set<RotationStrategy>(['highest_quota', 'lru', 'round_robin', 'health_priority']);
@@ -29,6 +31,9 @@ export interface RotationEvent {
 }
 export interface AutoSwitcherOptions {
   strategy?: RotationStrategy; defaultCooldownMs?: number; autoRefreshTokens?: boolean; usageTracker?: UsageTracker;
+  turnDetector?: () => ActiveTurnInfo;
+  waitTurnIdle?: (options?: WaitTurnIdleOptions) => Promise<{ idle: boolean; waitedMs: number; timedOut: boolean }>;
+  quotaDeferMs?: number;
 }
 
 /** 额度见底 / 429 速率限制自动轮换调度器 */
@@ -43,6 +48,10 @@ export class AutoSwitcher extends EventEmitter {
   private autoRefreshTokens: boolean;
   private monitorTimer: NodeJS.Timeout | null = null;
   private quotaGuardTimer: NodeJS.Timeout | null = null;
+  private quotaDeferTimer: NodeJS.Timeout | null = null;
+  private turnDetector: () => ActiveTurnInfo;
+  private waitTurnIdleFn: (options?: WaitTurnIdleOptions) => Promise<{ idle: boolean; waitedMs: number; timedOut: boolean }>;
+  private quotaDeferMs: number;
   private isRotating: boolean = false;
   private lastAutoSwitchAt: number = 0;
   private getConfig: (() => { enabled: boolean; thresholdPercent: number; cooldownMinutes: number } | null) | null = null;
@@ -56,14 +65,21 @@ export class AutoSwitcher extends EventEmitter {
     this.store = store;
     this.switcher = switcher || new SeamlessSwitcher();
     this.oauthService = oauthService || new OAuthService();
+    if (oauthService && typeof this.switcher.setOAuthService === 'function' && !this.switcher.hasOAuthService?.()) {
+      this.switcher.setOAuthService(oauthService);
+    }
     this.usageTracker = options?.usageTracker;
     this.lockedStrategy = options?.strategy;
     this.defaultCooldownMs = options?.defaultCooldownMs || 5 * 60 * 1000;
     this.autoRefreshTokens = options?.autoRefreshTokens ?? true;
+    this.turnDetector = options?.turnDetector || (() => detectActiveTurn());
+    this.waitTurnIdleFn = options?.waitTurnIdle || ((opts) => waitForTurnIdle(opts));
+    this.quotaDeferMs = options?.quotaDeferMs ?? 5000;
   }
 
   public setStrategy(strategy?: RotationStrategy): void { this.lockedStrategy = strategy; }
   public setTokenRefreshLeaderCheck(check: (() => boolean) | null): void { this.tokenRefreshLeaderCheck = check; }
+  public noteManualSwitch(): void { this.lastAutoSwitchAt = Date.now(); }
   public isCircuitBreakerTripped(): boolean { return Date.now() < this.breakerTrippedUntil; }
 
   public getEffectiveStrategy(): RotationStrategy {
@@ -94,7 +110,9 @@ export class AutoSwitcher extends EventEmitter {
   public async probeAccount(account: CodeBuddyAccount): Promise<{ valid: boolean; reason?: string }> {
     const ent = extractEnterpriseInfo(account);
     if (!ent.enterpriseId && !isCnAccount(account.domain)) return { valid: true, reason: 'intl_skip_probe' };
-    const baseUrl = getCodeBuddyBaseUrl(account.domain);
+    const baseUrl = /^https?:\/\//i.test(account.domain || '')
+      ? account.domain.replace(/\/+$/, '')
+      : getCodeBuddyBaseUrl(account.domain);
     const url = ent.enterpriseId
       ? `${baseUrl}${API_ENDPOINTS.ENTERPRISE_USER_USAGE}`
       : `${API_ENDPOINTS.CODEBUDDY_CN_BASE}${API_ENDPOINTS.CHECKIN_ACTIVITY_STATUS}`;
@@ -102,7 +120,26 @@ export class AutoSwitcher extends EventEmitter {
       const res = await httpRequest(url, {
         method: 'POST', headers: buildAuthHeaders(account, baseUrl, { 'Content-Type': 'application/json' }, ent.enterpriseId), body: {}, timeout: 6000
       });
-      if (res.status === 401 || res.data?.code === 401) { await this.store.updateStatus(account.id, 'expired'); return { valid: false, reason: t('err.probeUnauthorized') }; }
+      if (res.status === 401 || res.data?.code === 401) {
+        const refreshTok = account.refreshToken || (account.authRaw as any)?.refreshToken;
+        const isRejected = typeof (this.oauthService as any).isRefreshTokenRejected === 'function'
+          && (this.oauthService as any).isRefreshTokenRejected(refreshTok);
+        if (refreshTok && !isRejected) {
+          try {
+            const refreshed = typeof (this.oauthService as any).refreshAccountWithLock === 'function'
+              ? await (this.oauthService as any).refreshAccountWithLock(account, this.store, { domain: account.domain, enterpriseId: ent.enterpriseId || undefined })
+              : await this.oauthService.refreshAccessToken(refreshTok, account.domain, ent.enterpriseId || undefined);
+            account.accessToken = refreshed.accessToken;
+            if (refreshed.refreshToken) account.refreshToken = refreshed.refreshToken;
+            account.expiresAt = Date.now() + (refreshed.expiresIn || 7200) * 1000;
+            if (account.status === 'expired') account.status = 'idle';
+            await this.store.upsert(account);
+            return { valid: true, reason: 'refreshed_on_probe' };
+          } catch { /* 刷新失败则按真实过期处理 */ }
+        }
+        await this.store.updateStatus(account.id, 'expired');
+        return { valid: false, reason: t('err.probeUnauthorized') };
+      }
       if (res.status === 429 || res.data?.code === 429) { await this.store.markRateLimited(account.id, this.defaultCooldownMs); return { valid: false, reason: t('err.probeRateLimited') }; }
       return res.status === 200 && res.data?.code === 0 ? { valid: true } : { valid: true, reason: `HTTP ${res.status}` };
     } catch { return { valid: true, reason: 'network_warn' }; }
@@ -190,10 +227,15 @@ export class AutoSwitcher extends EventEmitter {
         const fromLabel = current ? resolveAccountDisplayName(current) : fromUid;
         const toLabel = resolveAccountDisplayName(next);
         const is429 = reason === 'rate_limited_429';
+        const isExpired = reason === 'token_expired';
         this.usageTracker.recordAction({
           type: 'switch', accountId: next.id, accountName: toLabel,
-          title: is429 ? t('act.autoSwitch429') : t('act.autoSwitchQuota'),
-          detail: is429 ? t('act.autoSwitch429Detail', fromLabel, toLabel) : t('act.autoSwitchQuotaDetail', fromLabel, toLabel)
+          title: is429 ? t('act.autoSwitch429') : isExpired ? t('act.autoSwitchAuth') : t('act.autoSwitchQuota'),
+          detail: is429
+            ? t('act.autoSwitch429Detail', fromLabel, toLabel)
+            : isExpired
+              ? t('act.autoSwitchAuthDetail', fromLabel, toLabel)
+              : t('act.autoSwitchQuotaDetail', fromLabel, toLabel)
         });
       }
       this.emit('rotation', baseEv as RotationEvent);
@@ -203,7 +245,7 @@ export class AutoSwitcher extends EventEmitter {
   }
 
   private async executeRotation(
-    currentUid: string, reason: 'quota_exhausted' | 'rate_limited_429', emptyMsg: string, beforePick?: () => Promise<void>
+    currentUid: string, reason: 'quota_exhausted' | 'rate_limited_429' | 'token_expired', emptyMsg: string, beforePick?: () => Promise<void>
   ): Promise<SwitchResult> {
     if (this.isRotating) throw new Error(t('err.concurrentSwitch'));
     this.checkCircuitBreaker();
@@ -240,9 +282,33 @@ export class AutoSwitcher extends EventEmitter {
       title: t('act.autoSwitch429'), detail: `${model || 'unknown'} (${t('status.rateLimited')})`
     });
     try {
+      // 等待当前失败轮次在 agent-harness 内落回 idle，避免切号信号与收尾写入相撞触发会话恢复横幅
+      await this.waitTurnIdleFn({ maxWaitMs: 2500, pollMs: 200, settleMs: 400 });
+      const currentAfterWait = this.store.getActive();
+      if (!currentAfterWait || currentAfterWait.uid !== uid || this.isRotating || this.isCircuitBreakerTripped()) return;
       const res = await this.handleRateLimit429(uid, Math.max(60_000, resetAt - Date.now()), model);
       if (res.success && !res.needsElevation && !res.needsFullRestart) this.lastAutoSwitchAt = Date.now();
     } catch (err: any) { console.warn(`[AutoSwitcher][429] 被动限流自动切换失败: ${err?.message || err}`); }
+  }
+
+  public async handlePassiveAuthExpired(uid: string): Promise<void> {
+    const active = this.store.getActive();
+    if (!active || (uid && active.uid !== uid) || this.isRotating || this.isCircuitBreakerTripped()) return;
+    const probe = await this.probeAccount(active);
+    if (probe.valid) {
+      if (probe.reason === 'refreshed_on_probe') {
+        await this.switcher.switchAccount(active, this.store).catch(() => {});
+      }
+      return;
+    }
+    const cfg = getVscodeSafe()?.workspace?.getConfiguration('buddyRelay');
+    if (cfg && !cfg.get('autoSwitch.enabled', true)) return;
+    try {
+      await this.waitTurnIdleFn({ maxWaitMs: 2500, pollMs: 200, settleMs: 300 });
+      if (this.isRotating || this.isCircuitBreakerTripped()) return;
+      const res = await this.executeRotation(active.uid, 'token_expired', t('err.noHealthyBackup'));
+      if (res.success && !res.needsElevation && !res.needsFullRestart) this.lastAutoSwitchAt = Date.now();
+    } catch (err: any) { console.warn(`[AutoSwitcher][3004] 登录失效自动切换失败: ${err?.message || err}`); }
   }
 
   public startMonitor(intervalMs: number = 60_000): void {
@@ -254,25 +320,39 @@ export class AutoSwitcher extends EventEmitter {
     this.stopQuotaGuard();
   }
 
+  private async checkQuotaGuardOnce(): Promise<void> {
+    try {
+      const cfg = this.getConfig?.();
+      if (!cfg?.enabled) return;
+      if (this.lastAutoSwitchAt && Date.now() - this.lastAutoSwitchAt < cfg.cooldownMinutes * 60_000) return;
+      const active = this.store.getActive();
+      const pct = active?.uid ? combinedQuotaPercent(active) : null;
+      if (!active?.uid || pct == null || Number.isNaN(pct) || pct > cfg.thresholdPercent) return;
+      const turn = this.turnDetector();
+      if (turn.active) {
+        console.log(`[BuddyRelay][QuotaGuard] 检测到活跃对话轮次 (${turn.lastType || 'running'})，延后 ${this.quotaDeferMs}ms 待本轮结束后切号`);
+        if (!this.quotaDeferTimer) {
+          this.quotaDeferTimer = setTimeout(() => {
+            this.quotaDeferTimer = null;
+            void this.checkQuotaGuardOnce();
+          }, this.quotaDeferMs);
+        }
+        return;
+      }
+      const res = await this.handleQuotaExhausted(active.uid, `剩余算力 ${pct}% 低于阈值 ${cfg.thresholdPercent}%`);
+      if (res.success && !res.needsElevation && !res.needsFullRestart) this.lastAutoSwitchAt = Date.now();
+    } catch (err: any) { console.warn(`[BuddyRelay][QuotaGuard] 巡检异常: ${err.message}`); }
+  }
+
   public startQuotaGuard(getConfig: () => { enabled: boolean; thresholdPercent: number; cooldownMinutes: number } | null): void {
     if (this.quotaGuardTimer) return;
     this.getConfig = getConfig;
-    this.quotaGuardTimer = setInterval(async () => {
-      try {
-        const cfg = this.getConfig?.();
-        if (!cfg?.enabled) return;
-        if (this.lastAutoSwitchAt && Date.now() - this.lastAutoSwitchAt < cfg.cooldownMinutes * 60_000) return;
-        const active = this.store.getActive();
-        const pct = active?.uid ? combinedQuotaPercent(active) : null;
-        if (!active?.uid || pct == null || Number.isNaN(pct) || pct > cfg.thresholdPercent) return;
-        const res = await this.handleQuotaExhausted(active.uid, `剩余算力 ${pct}% 低于阈值 ${cfg.thresholdPercent}%`);
-        if (res.success && !res.needsElevation && !res.needsFullRestart) this.lastAutoSwitchAt = Date.now();
-      } catch (err: any) { console.warn(`[BuddyRelay][QuotaGuard] 巡检异常: ${err.message}`); }
-    }, 60_000);
+    this.quotaGuardTimer = setInterval(() => { void this.checkQuotaGuardOnce(); }, 60_000);
   }
 
   public stopQuotaGuard(): void {
     if (this.quotaGuardTimer) { clearInterval(this.quotaGuardTimer); this.quotaGuardTimer = null; }
+    if (this.quotaDeferTimer) { clearTimeout(this.quotaDeferTimer); this.quotaDeferTimer = null; }
   }
 
   public async autoSwitchOn429(cooldownMs?: number): Promise<SwitchResult | null> {
@@ -282,6 +362,10 @@ export class AutoSwitcher extends EventEmitter {
   }
 
   public async runHealthCycle(): Promise<{ recoveredCount: number; refreshedCount: number }> {
+    const isRejectedFn = (rt: string) =>
+      typeof (this.oauthService as any).isRefreshTokenRejected === 'function' && (this.oauthService as any).isRefreshTokenRejected(rt);
+    await syncHostTokensToStore(this.store, { isRefreshTokenRejected: isRejectedFn }).catch(() => {});
+
     const all = this.store.getAll();
     const now = Date.now();
     let recoveredCount = 0;
@@ -296,13 +380,18 @@ export class AutoSwitcher extends EventEmitter {
           recoveredCount++;
         }
         if (acc.status === 'disabled' || !canRefreshNetwork || !this.autoRefreshTokens || !acc.refreshToken || !acc.expiresAt) continue;
+        // 已被服务端永久拒签（401/12153）的一次性 RT 绝不再重放；未拒签的 expired 账号允许走互斥锁尝试救活一次
+        if (isRejectedFn(acc.refreshToken)) continue;
         const needsRefresh = (acc.expiresAt - now) < 3600_000 || acc.status === 'expired';
         if (needsRefresh && now - (this.lastRefreshFailAt.get(acc.id) || 0) >= 600_000) toRefresh.push(acc);
       }
 
       await mapWithConcurrency(toRefresh, 4, async (acc) => {
         try {
-          const refreshed = await this.oauthService.refreshAccessToken(acc.refreshToken!, acc.domain, extractEnterpriseInfo(acc).enterpriseId || undefined);
+          const entId = extractEnterpriseInfo(acc).enterpriseId || undefined;
+          const refreshed = typeof (this.oauthService as any).refreshAccountWithLock === 'function'
+            ? await (this.oauthService as any).refreshAccountWithLock(acc, this.store, { domain: acc.domain, enterpriseId: entId })
+            : await this.oauthService.refreshAccessToken(acc.refreshToken!, acc.domain, entId);
           acc.accessToken = refreshed.accessToken;
           if (refreshed.refreshToken) acc.refreshToken = refreshed.refreshToken;
           acc.expiresAt = now + (refreshed.expiresIn || 7200) * 1000;
@@ -310,7 +399,12 @@ export class AutoSwitcher extends EventEmitter {
           this.lastRefreshFailAt.delete(acc.id);
           await this.store.upsert(acc);
           refreshedCount++;
-        } catch { this.lastRefreshFailAt.set(acc.id, now); }
+        } catch (err: any) {
+          this.lastRefreshFailAt.set(acc.id, now);
+          if (isAuthRefreshPermanentRejection(err) && acc.status !== 'expired') {
+            await this.store.updateStatus(acc.id, 'expired').catch(() => {});
+          }
+        }
       });
     };
 

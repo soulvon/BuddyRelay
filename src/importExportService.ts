@@ -6,6 +6,7 @@ import { CheckinService, todayCN } from './checkinService';
 import { CockpitImporter } from './cockpitImporter';
 import { extractEnterpriseInfo, parseJwtPayloadSafe, resolveEnterprisePaymentType } from './domain';
 import { readHostLoginUid } from './hostSession';
+import { readHostSharedAccountForImport } from './hostTokenSync';
 import { t } from './i18n';
 
 export type NotifyFn = (level: 'success' | 'error' | 'warn', message: string, detail?: string) => void;
@@ -182,9 +183,16 @@ export async function readLocalHostAccount(
     if (!uid) { callbacks.sendNotify('error', t('err.noLocalSession')); return; }
     if (store.get(uid)) { callbacks.sendNotify('error', t('err.duplicateAccount')); return; }
     let account: CodeBuddyAccount | undefined;
+    let vaultErr: string | undefined;
     try { account = importer.findAccountByUid(uid); }
-    catch (err: any) { callbacks.sendNotify('error', t('err.localTokenLocked', uid, err?.message || String(err))); return; }
-    if (!account) { callbacks.sendNotify('error', t('err.localTokenLocked', uid, t('err.localNoVaultMatch'))); return; }
+    catch (err: any) { vaultErr = err?.message || String(err); }
+    if (!account) {
+      account = readHostSharedAccountForImport(uid) || undefined;
+    }
+    if (!account) {
+      callbacks.sendNotify('error', t('err.localTokenLocked', uid, vaultErr || t('err.localNoVaultMatch')));
+      return;
+    }
     await store.upsert(account);
     checkinService.syncAccountStatus(account, store).catch(() => {});
     callbacks.sendNotify('success', t('msg.localImported', formatAccountLabel(account, store.getPrivacyMode?.() ?? false)));

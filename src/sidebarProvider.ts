@@ -270,8 +270,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       if (res.needsFullRestart) { await this.promptFullRestart(); return; }
       if (res.success) {
         if (target.uid) { try { acquireLock(target.uid); } catch {} this.options?.onActiveSwitched?.(target.uid); }
-        if (this.modelQuotaService) void this.modelQuotaService.syncAccount(target, this.store).then((r) => { if (r.ok) this.schedulePostState(50); }).catch(() => {});
+        if (this.modelQuotaService) void this.modelQuotaService.syncAccount(target, this.store).then((r) => { if (r.ok || r.unauthorized) this.schedulePostState(50); }).catch(() => {});
         this.sendNotify('success', t('msg.switched', label));
+      } else if (res.error === 'TOKEN_EXPIRED') {
+        this.schedulePostState(20);
+        this.notifySwitchFailure(res.message, res.detail);
       } else {
         const doc = this.switcher.runDoctor();
         if (doc.status === 'needs_elevation' && doc.elevationPlan) { await this.promptElevationAndApply(doc.elevationPlan, target); return; }

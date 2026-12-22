@@ -5,6 +5,8 @@ import { PATHS, PATCH_V5 } from './constants';
 import { atomicWriteJsonSync, readJsonFileSafe } from './atomicFile';
 import { CodeBuddyAccount, AccountStore, resolveAccountDisplayName } from './accountStore';
 import { extractEnterpriseInfo } from './domain';
+import { OAuthService, isAuthRefreshPermanentRejection } from './oauthService';
+import { syncHostTokensToStore } from './hostTokenSync';
 import { SessionHealer, normalizeLinkTarget } from './sessionHealer';
 import { t } from './i18n';
 import {
@@ -39,6 +41,11 @@ const switchFail = (
   account: CodeBuddyAccount, patchResult: PatchApplyResult, junctionResult: JunctionResult, message: string, extra?: Partial<SwitchResult>
 ): SwitchResult => ({ success: false, account, patchResult, junctionResult, message, ...extra });
 
+const PRE_SWITCH_REFRESH_WINDOW_MS = 10 * 60_000;
+const VERIFIED_TOKEN_TTL_MS = 45_000;
+
+const isAuthRefreshRejected = isAuthRefreshPermanentRejection;
+
 /**
  * BuddyRelay 热切中枢与底层通信引擎
  * 专职切号串行编排、NTFS Junction 物理会话穿透映射、byok-switch.json 指令投递与回执闭环；
@@ -48,20 +55,27 @@ export class SeamlessSwitcher {
   private customCmdPath?: string;
   private readonly healer: SessionHealer;
   private readonly patchEngine: PatchEngine;
+  private oauthService?: OAuthService;
+  private verifiedTokens = new Map<string, number>();
   private _switchQueue: Promise<unknown> = Promise.resolve();
   private _isSwitching: boolean = false;
 
   constructor(options?: {
     mainJsPath?: string; cmdPath?: string; healer?: SessionHealer;
     appRoot?: string; stagedPatchDir?: string; elevateRunner?: ElevateRunner;
+    oauthService?: OAuthService;
   }) {
     this.customCmdPath = options?.cmdPath;
     this.healer = options?.healer || new SessionHealer();
+    this.oauthService = options?.oauthService;
     this.patchEngine = new PatchEngine({
       mainJsPath: options?.mainJsPath, appRoot: options?.appRoot,
       stagedPatchDir: options?.stagedPatchDir, elevateRunner: options?.elevateRunner
     });
   }
+
+  public setOAuthService(oauthService?: OAuthService): void { this.oauthService = oauthService; }
+  public hasOAuthService(): boolean { return Boolean(this.oauthService); }
 
   public locateMainJs(): string | null { return this.patchEngine.locateMainJs(); }
   public checkPatch(targetPath?: string): PatchCheckResult { return this.patchEngine.checkPatch(targetPath); }
@@ -279,6 +293,77 @@ export class SeamlessSwitcher {
     return matched;
   }
 
+  private async ensureFreshTokenForSwitch(
+    account: CodeBuddyAccount, store?: AccountStore
+  ): Promise<{ ok: true } | { ok: false; detail?: string }> {
+    if (!this.oauthService) return { ok: true };
+    if (store) {
+      const isRej = (rt: string) =>
+        typeof (this.oauthService as any).isRefreshTokenRejected === 'function' && (this.oauthService as any).isRefreshTokenRejected(rt);
+      await syncHostTokensToStore(store, { isRefreshTokenRejected: isRej }).catch(() => {});
+      const synced = store.get(account.id) || store.get(account.uid);
+      if (synced && synced !== account) {
+        account.accessToken = synced.accessToken;
+        account.refreshToken = synced.refreshToken;
+        account.expiresAt = synced.expiresAt;
+        account.status = synced.status;
+      }
+    }
+    const now = Date.now();
+    const ent = extractEnterpriseInfo(account);
+    const hardExpired = account.status === 'expired' || (typeof account.expiresAt === 'number' && account.expiresAt > 0 && account.expiresAt <= now);
+    const nearExpiry = !account.expiresAt || (account.expiresAt - now) < PRE_SWITCH_REFRESH_WINDOW_MS;
+    let serverRejected = false;
+
+    if (!hardExpired && !nearExpiry) {
+      const verifyFn = (this.oauthService as any).verifyAccessToken;
+      if (typeof verifyFn !== 'function') return { ok: true };
+      const cacheKey = `${account.uid}:${account.accessToken}`;
+      const verifiedAt = this.verifiedTokens.get(cacheKey) || 0;
+      if (verifiedAt > 0 && now - verifiedAt < VERIFIED_TOKEN_TTL_MS) return { ok: true };
+      const verdict = await verifyFn.call(this.oauthService, account.accessToken, account.domain, ent.enterpriseId || undefined);
+      if (verdict === 'valid') {
+        if (this.verifiedTokens.size >= 64) this.verifiedTokens.clear();
+        this.verifiedTokens.set(cacheKey, Date.now());
+        return { ok: true };
+      }
+      if (verdict !== 'unauthorized') return { ok: true };
+      // 服务端明确返回 401（如 28 天长效 JWT 被后台吊销）：立即走 refreshToken 自救，绝不把死 Token 写入宿主引发 3004
+      this.verifiedTokens.delete(cacheKey);
+      serverRejected = true;
+    }
+
+    const refreshTok = account.refreshToken || (account.authRaw as any)?.refreshToken;
+    if (!refreshTok) {
+      if (serverRejected) {
+        account.status = 'expired';
+        if (store) await store.updateStatus(account.id, 'expired');
+      }
+      return (hardExpired || serverRejected) ? { ok: false, detail: 'missing refreshToken on expired/revoked account' } : { ok: true };
+    }
+    try {
+      const refreshed = typeof (this.oauthService as any).refreshAccountWithLock === 'function'
+        ? await (this.oauthService as any).refreshAccountWithLock(account, store, { domain: account.domain, enterpriseId: ent.enterpriseId || undefined, skipHostSync: true })
+        : await this.oauthService.refreshAccessToken(refreshTok, account.domain, ent.enterpriseId || undefined);
+      account.accessToken = refreshed.accessToken;
+      if (refreshed.refreshToken) account.refreshToken = refreshed.refreshToken;
+      account.expiresAt = Date.now() + (refreshed.expiresIn || 7200) * 1000;
+      if (account.status === 'expired') account.status = 'idle';
+      if (store) await store.upsert(account);
+      this.verifiedTokens.set(`${account.uid}:${account.accessToken}`, Date.now());
+      return { ok: true };
+    } catch (err: any) {
+      if (isAuthRefreshRejected(err)) {
+        account.status = 'expired';
+        if (store) await store.updateStatus(account.id, 'expired');
+        return { ok: false, detail: err?.message || String(err) };
+      }
+      // 网络抖动或 5xx 临时不可用：若当前 accessToken 未硬过期且未被服务端明确 401 拒签则放行，否则 fail-closed 防 3004
+      if (hardExpired || serverRejected) return { ok: false, detail: err?.message || String(err) };
+      return { ok: true };
+    }
+  }
+
   private async doSwitchAccount(accountOrUid: CodeBuddyAccount | string, store?: AccountStore): Promise<SwitchResult> {
     let account: CodeBuddyAccount | undefined;
     if (typeof accountOrUid === 'string') {
@@ -287,12 +372,17 @@ export class SeamlessSwitcher {
       if (!account) throw new Error(t('err.notInPool', accountOrUid));
     } else account = accountOrUid;
 
+    const label = resolveAccountDisplayName(account);
     const emptyJunction = juncResult(false, '', '', t('sw.patchHealFailed'));
     const patchResult = this.healPatch();
     if (!patchResult.success) {
       return switchFail(account, patchResult, emptyJunction,
         patchResult.needsElevation ? patchResult.message : t('sw.patchInjectFailed', patchResult.message),
         { needsElevation: patchResult.needsElevation, elevationPlan: patchResult.elevationPlan, error: patchResult.error, detail: patchResult.detail });
+    }
+    const freshCheck = await this.ensureFreshTokenForSwitch(account, store);
+    if (!freshCheck.ok) {
+      return switchFail(account, patchResult, emptyJunction, t('sw.tokenExpired', label), { error: 'TOKEN_EXPIRED', detail: freshCheck.detail });
     }
     const junctionResult = this.ensureJunction(account.uid);
     if (!junctionResult.success) {
@@ -302,7 +392,6 @@ export class SeamlessSwitcher {
     try { cmdTs = (await this.writeSwitchCommand(account)).ts; }
     catch (err: any) { return switchFail(account, patchResult, junctionResult, t('sw.cmdWriteFailed', err.message), { error: err.message }); }
 
-    const label = resolveAccountDisplayName(account);
     if (patchResult.repatched) {
       return switchFail(account, patchResult, junctionResult, t('sw.repatchPending', label), { needsFullRestart: true, error: 'NEEDS_FULL_RESTART' });
     }
@@ -352,6 +441,16 @@ export class SeamlessSwitcher {
     checks.push({ id: 'watcher', ok: watcherAlive, detail: watcherAlive ? t('doctor.watcherAlive') : t('doctor.watcherDown') });
     const cmdPending = fs.existsSync(this.customCmdPath || PATHS.BYOK_SWITCH_FILE);
     checks.push({ id: 'command', ok: true, detail: cmdPending ? t('doctor.cmdPending') : t('doctor.cmdIdle') });
+    const comp = this.patchEngine.checkCompanionStatus(mainPath);
+    if (comp.detected > 0) {
+      checks.push({
+        id: 'companion_hotswap',
+        ok: comp.active === comp.detected,
+        detail: comp.active === comp.detected
+          ? t('doctor.companionOk', comp.active, comp.detected)
+          : t('doctor.companionPartial', comp.active, comp.detected, comp.details.join(', '))
+      });
+    }
 
     if (!hasR3) {
       const rep = this.healPatch(mainPath);

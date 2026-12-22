@@ -50,6 +50,13 @@ interface ParsedTokenEvent {
   date: string; uid: string; source: TokenSource; model: string; displayName: string;
   input: number; cacheRead: number; cacheWrite: number; output: number; thinking: number;
   total: number; credits: number; dedupKey: string;
+  tsMs?: number; sessionId?: string;
+}
+interface UidTimelinePoint { tsMs: number; uid: string; }
+interface V51AttributionIndex {
+  ideSessionIds: Set<string>;
+  sessionTimelines: Map<string, UidTimelinePoint[]>;
+  globalTimeline: UidTimelinePoint[];
 }
 interface IdeParseState {
   firstUid: string;
@@ -70,10 +77,22 @@ interface CachedFileEntry {
 }
 interface PersistedLedgerCache { version: number; updatedAt: number; files: Record<string, CachedFileEntry>; }
 
+const CACHE_VERSION = 2;
 const DEFAULT_TTL_MS = 25_000;
 const HEAD_SIG_BYTES = 128;
 const SESSION_DIR_RE = /^\d{8}T\d{6}$/;
-const UID_PATTERNS = [/identity=\{"uid":"([0-9a-f-]{36})"/, /currentUid:\s*([0-9a-f-]{36})/];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UID_PATTERNS = [
+  /identity=\{"uid":"([0-9a-f-]{36})"/,
+  /currentUid:\s*([0-9a-f-]{36})/,
+  /\[AgentHarnessHost\] account\/provision state=authenticated uid=([0-9a-f-]{36})/,
+  /Session restored from secret storage\.\s*uid:\s*([0-9a-f-]{36})/
+];
+const V51_LOG_TS_RE = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}\.\d+)/;
+const V51_UID_LINE_RE = /(?:account\/provision state=authenticated uid=|\[BYOK-SWITCH\] (?:switched to|migrated \d+ catalog sessions to) uid=|Session restored from secret storage\.\s*uid:\s*)([0-9a-f-]{36})/;
+const V51_SESSION_ID_RE = /\b(?:session|conversation)=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+const V51_WORKER_FAST_RE = /account\/provision state=authenticated uid=|\[BYOK-SWITCH\] (?:switched to|migrated \d+ catalog sessions to) uid=|Session restored from secret storage\.|\bsession=[0-9a-f]{8}-|\bconversation=[0-9a-f]{8}-/gi;
+const ATTRIBUTION_MAX_GAP_MS = 72 * 3600_000;
 const MODEL_PREPARED_RE = /\[CraftInvokableAgent\]\s*\[([0-9a-f]+)\]\s*Model prepared:\s*(.+?)\s*\(([^)]+)\)/;
 const MODEL_INIT_RE = /ModelProvider initialized,\s*modelId:\s*([^\s,]+)(?:,\s*modelName:\s*([^,\r\n]+))?/;
 const MODEL_MAX_TOKENS_RE = /max_tokens resolved:.*?\bmodelId=([^\s,]+)/;
@@ -330,8 +349,71 @@ function parseIdeChunk(text: string, state: IdeParseState): ParsedTokenEvent[] {
   return events;
 }
 
+function collectV51AuthLogFiles(hostLogDirs: string[]): string[] {
+  const files: string[] = [];
+  for (const logRoot of hostLogDirs) {
+    if (!isRealDir(logRoot)) continue;
+    for (const sessName of safeReaddirNames(logRoot)) {
+      if (!SESSION_DIR_RE.test(sessName)) continue;
+      const sessDir = path.join(logRoot, sessName);
+      if (!isRealDir(sessDir)) continue;
+      const mainLog = path.join(sessDir, 'main.log');
+      if (safeStatFile(mainLog)) files.push(mainLog);
+      for (const winName of safeReaddirNames(sessDir)) {
+        const workerLog = path.join(sessDir, winName, 'codebuddyNativeChatWorker.log');
+        if (safeStatFile(workerLog)) files.push(workerLog);
+      }
+    }
+  }
+  return Array.from(new Set(files));
+}
+
+function parseV51AuthLogFile(filePath: string): { uidPoints: UidTimelinePoint[]; sessionIds: string[] } {
+  let text: string;
+  try { text = fs.readFileSync(filePath, 'utf8'); } catch { return { uidPoints: [], sessionIds: [] }; }
+  const uidPoints: UidTimelinePoint[] = [];
+  const sessionSet = new Set<string>();
+  V51_WORKER_FAST_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = V51_WORKER_FAST_RE.exec(text)) !== null) {
+    const lineStart = text.lastIndexOf('\n', m.index) + 1;
+    const nl = text.indexOf('\n', m.index);
+    const lineEnd = nl === -1 ? text.length : (nl > lineStart && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl);
+    V51_WORKER_FAST_RE.lastIndex = nl === -1 ? text.length : nl + 1;
+    const line = text.slice(lineStart, lineEnd);
+
+    const um = V51_UID_LINE_RE.exec(line);
+    if (um) {
+      const tm = V51_LOG_TS_RE.exec(line);
+      if (tm) {
+        const tsMs = Date.parse(`${tm[1]}T${tm[2]}`);
+        if (Number.isFinite(tsMs)) uidPoints.push({ tsMs, uid: um[1] });
+      }
+    }
+    const sm = V51_SESSION_ID_RE.exec(line);
+    if (sm) sessionSet.add(sm[1].toLowerCase());
+  }
+  return { uidPoints, sessionIds: Array.from(sessionSet) };
+}
+
+function lookupUidAtTime(timeline: UidTimelinePoint[], tsMs: number): string {
+  if (!timeline.length || !Number.isFinite(tsMs) || tsMs <= 0) return '';
+  let lo = 0;
+  let hi = timeline.length - 1;
+  let best = -1;
+  const ceiling = tsMs + 10_000;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (timeline[mid].tsMs <= ceiling) { best = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  if (best >= 0 && tsMs - timeline[best].tsMs <= ATTRIBUTION_MAX_GAP_MS) return timeline[best].uid;
+  if (best < 0 && timeline[0].tsMs - tsMs <= 30_000) return timeline[0].uid;
+  return '';
+}
+
 function parseJsonlChunk(
-  text: string, normPath: string, source: TokenSource, fallbackMtimeMs: number, startLine: number
+  text: string, normPath: string, source: TokenSource, fallbackMtimeMs: number, startLine: number, sessionId: string = ''
 ): { events: ParsedTokenEvent[]; nextLine: number } {
   const events: ParsedTokenEvent[] = [];
   if (!text.length) return { events, nextLine: startLine };
@@ -384,7 +466,8 @@ function parseJsonlChunk(
 
     events.push({
       date: toUtc8Date(tsMs), uid: 'unattributed', source, model, displayName: model,
-      input, cacheRead, cacheWrite, output, thinking, total, credits: 0, dedupKey
+      input, cacheRead, cacheWrite, output, thinking, total, credits: 0, dedupKey,
+      tsMs, ...(sessionId ? { sessionId } : {})
     });
   }
   const nextLine = lineAtPos + countNewlines(text, countedPos, text.length - 1) + 1;
@@ -437,7 +520,9 @@ function scanFileWithIncrementalCache(
           };
           return { entry, dirty: true };
         }
-        const parsed = parseJsonlChunk(deltaText, key, source, st.mtimeMs, cached.lineCount || 0);
+        const rawBase = path.basename(filePath, '.jsonl').toLowerCase();
+        const sid = UUID_RE.test(rawBase) ? rawBase : '';
+        const parsed = parseJsonlChunk(deltaText, key, source, st.mtimeMs, cached.lineCount || 0, sid);
         const entry: CachedFileEntry & { endedWithNl?: boolean } = {
           size: st.size, mtimeMs: sigMtime, source, events: cached.events.concat(parsed.events),
           offset: st.size, headSig: cached.headSig, lineCount: parsed.nextLine,
@@ -467,7 +552,9 @@ function scanFileWithIncrementalCache(
     return { entry, dirty: true };
   }
 
-  const parsed = parseJsonlChunk(text, key, source, st.mtimeMs, 0);
+  const rawBase = path.basename(filePath, '.jsonl').toLowerCase();
+  const sid = UUID_RE.test(rawBase) ? rawBase : '';
+  const parsed = parseJsonlChunk(text, key, source, st.mtimeMs, 0, sid);
   const entry: CachedFileEntry & { endedWithNl?: boolean } = {
     size: st.size, mtimeMs: sigMtime, source, events: parsed.events, offset: rawBuf.length, headSig, lineCount: parsed.nextLine, endedWithNl
   };
@@ -477,7 +564,7 @@ function scanFileWithIncrementalCache(
 function isValidPersistedCache(data: unknown): data is PersistedLedgerCache {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const obj = data as Partial<PersistedLedgerCache>;
-  return obj.version === 1 && Boolean(obj.files) && typeof obj.files === 'object' && !Array.isArray(obj.files);
+  return (obj.version === CACHE_VERSION || obj.version === 1) && Boolean(obj.files) && typeof obj.files === 'object' && !Array.isArray(obj.files);
 }
 
 export class TokenLedger {
@@ -486,6 +573,7 @@ export class TokenLedger {
   private ttlMs: number;
   private cacheHealthy = true;
   private fileCache: Record<string, CachedFileEntry> | null = null;
+  private authLogCache = new Map<string, { sig: string; uidPoints: UidTimelinePoint[]; sessionIds: string[] }>();
   private lastSummary: TokenLedgerSummary | null = null;
   private lastSummaryAt = 0;
   private inFlight: Promise<TokenLedgerSummary> | null = null;
@@ -530,13 +618,68 @@ export class TokenLedger {
       this.fileCache = {};
     } else if (res.status === 'ok' && isValidPersistedCache(res.data)) {
       this.cacheHealthy = true;
-      this.fileCache = { ...res.data.files };
+      // v1 -> v2 无损升级：丢弃不含 tsMs/sessionId 的旧缓存并重建，不触发损坏熔断
+      this.fileCache = res.data.version === CACHE_VERSION ? { ...res.data.files } : {};
     } else {
       console.warn(`[BuddyRelay][TokenLedger] 缓存读取异常，已启用损坏拒写保护: ${res.status === 'error' ? res.error.message : '缓存结构无效'}`);
       this.cacheHealthy = false;
       this.fileCache = {};
     }
     return this.fileCache;
+  }
+
+  private buildV51AttributionIndex(hostLogDirs: string[]): V51AttributionIndex {
+    const ideSessionIds = new Set<string>();
+    const sessionTimelines = new Map<string, UidTimelinePoint[]>();
+    const globalTimeline: UidTimelinePoint[] = [];
+    const authFiles = collectV51AuthLogFiles(hostLogDirs);
+    const activeKeys = new Set<string>();
+
+    for (const f of authFiles) {
+      const st = safeStatFile(f);
+      if (!st) continue;
+      const key = normalizeCacheKey(f);
+      activeKeys.add(key);
+      const sig = `${st.size}:${Math.floor(st.mtimeMs)}`;
+      let parsed = this.authLogCache.get(key);
+      if (!parsed || parsed.sig !== sig) {
+        const res = parseV51AuthLogFile(f);
+        parsed = { sig, ...res };
+        this.authLogCache.set(key, parsed);
+      }
+      if (parsed.uidPoints.length > 0) globalTimeline.push(...parsed.uidPoints);
+      for (const sid of parsed.sessionIds) {
+        ideSessionIds.add(sid);
+        if (parsed.uidPoints.length > 0) {
+          const list = sessionTimelines.get(sid) || [];
+          list.push(...parsed.uidPoints);
+          sessionTimelines.set(sid, list);
+        }
+      }
+    }
+    for (const k of this.authLogCache.keys()) if (!activeKeys.has(k)) this.authLogCache.delete(k);
+    globalTimeline.sort((a, b) => a.tsMs - b.tsMs);
+    for (const list of sessionTimelines.values()) list.sort((a, b) => a.tsMs - b.tsMs);
+    return { ideSessionIds, sessionTimelines, globalTimeline };
+  }
+
+  private applyV51Attribution(events: ParsedTokenEvent[], index: V51AttributionIndex): ParsedTokenEvent[] {
+    if (index.globalTimeline.length === 0 && index.ideSessionIds.size === 0) return events;
+    return events.map((ev) => {
+      if (ev.source !== 'cli' || (ev.uid && ev.uid !== 'unattributed')) return ev;
+      const sid = ev.sessionId || '';
+      const tsMs = ev.tsMs || 0;
+      const isIdeSess = Boolean(sid && index.ideSessionIds.has(sid));
+      const bySess = sid ? lookupUidAtTime(index.sessionTimelines.get(sid) || [], tsMs) : '';
+      const byGlobal = !bySess && isIdeSess ? lookupUidAtTime(index.globalTimeline, tsMs) : '';
+      const resolvedUid = bySess || byGlobal;
+      if (!resolvedUid && !isIdeSess) return ev;
+      return {
+        ...ev,
+        ...(resolvedUid ? { uid: resolvedUid } : {}),
+        ...(isIdeSess ? { source: 'ide' as const } : {})
+      };
+    });
   }
 
   private async scanAndAggregate(): Promise<TokenLedgerSummary> {
@@ -571,13 +714,15 @@ export class TokenLedger {
 
     if (dirty && this.cacheHealthy && !this.disposed) {
       try {
-        withFileLockSync(this.cacheFilePath, () => atomicWriteJsonSync(this.cacheFilePath, { version: 1, updatedAt: now, files: cache }, 0, false));
+        withFileLockSync(this.cacheFilePath, () => atomicWriteJsonSync(this.cacheFilePath, { version: CACHE_VERSION, updatedAt: now, files: cache }, 0, false));
       } catch (err: any) {
         console.warn('[BuddyRelay][TokenLedger] 缓存写入失败:', err?.message || err);
       }
     }
 
-    const summary = this.aggregateEvents(Array.from(byDedup.values()), now, Date.now() - startMs);
+    const attrIndex = this.buildV51AttributionIndex(hostLogDirs);
+    const attributed = this.applyV51Attribution(Array.from(byDedup.values()), attrIndex);
+    const summary = this.aggregateEvents(attributed, now, Date.now() - startMs);
     this.lastSummary = summary;
     this.lastSummaryAt = now;
     return summary;

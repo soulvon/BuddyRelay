@@ -31,11 +31,12 @@ export async function activate(context: vscode.ExtensionContext) {
   initI18n();
 
   const store = new AccountStore(context);
+  const oauthService = new OAuthService();
   const switcher = new SeamlessSwitcher({
     mainJsPath: vscode.workspace.getConfiguration('buddyRelay').get<string>('mainJsPath', '').trim() || undefined,
-    appRoot: vscode.env.appRoot
+    appRoot: vscode.env.appRoot,
+    oauthService
   });
-  const oauthService = new OAuthService();
   const checkinService = new CheckinService(undefined, oauthService);
   const modelQuotaService = new ModelQuotaService({ checkinService, appRoot: vscode.env.appRoot });
   const importer = new CockpitImporter();
@@ -57,7 +58,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const sidebarProvider = new SidebarProvider(
     context.extensionUri, store, switcher, checkinService, importer, oauthService, usageTracker,
-    { tokenLedger, modelQuotaService }
+    { tokenLedger, modelQuotaService, onActiveSwitched: () => autoSwitcher.noteManualSwitch() }
   );
   sidebarProviderInstance = sidebarProvider;
   statusBarManager = new StatusBarManager(
@@ -163,7 +164,7 @@ function registerCommands(context: vscode.ExtensionContext, store: AccountStore,
         const res = await switcher.switchAccount(target, store);
         if (res.needsElevation && res.elevationPlan) { await sidebarProvider.promptElevationAndApply(res.elevationPlan, target); return; }
         if (res.needsFullRestart) { await sidebarProvider.promptFullRestart(); return; }
-        if (res.success) { if (target.uid) acquireLock(target.uid); sidebarProvider.sendNotify('success', t('msg.switched', label)); }
+        if (res.success) { if (target.uid) acquireLock(target.uid); autoSwitcherInstance?.noteManualSwitch(); sidebarProvider.sendNotify('success', t('msg.switched', label)); }
         else sidebarProvider.notifySwitchFailure(t('msg.switchFailed', res.message), res.detail);
       });
     }],
