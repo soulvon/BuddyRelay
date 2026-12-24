@@ -226,7 +226,9 @@ export const PATCH_V5 = {
   // R8 (2026-12-22)：5.x 同域同租户原地热换凭证（__byokIsInPlace 守卫 authorityEpoch/ReadPlane + 500ms 轮询 + 消除 catalog 竞态）
   // R9 (2026-12-22)：CN 域名别名归一（防首次切号误判跨域）+ SessionBusV2 热切窗口放行瞬态 principal mismatch
   // R10 (2026-12-22)：防吊销加固（doRefreshSession 双向令牌回推 + 休眠唤醒 5 分钟无意义强刷抑制 + SessionPresence 热切防抖）
-  V5_MARKER: '/*__BYOK_V5_R10__*/',
+  // R11 (2026-12-24)：Watcher PID 状态文件（消除 mtime 误判重启）+ WSL/远程 catalog conversation_runtime_sources 冲突自愈与日志
+  V5_MARKER: '/*__BYOK_V5_R11__*/',
+  REVISION: 'V5_R11',
 
   // 锚点 1: 会话服务类构造函数注入全局会话实例
   // 类名随宿主构建漂移 (AM -> HM)，硬编码类名必失效；
@@ -253,10 +255,10 @@ export const PATCH_V5 = {
   // 挂起或拒绝时 watcher 永不启动（2026-11-02 事故实证）。构造函数实例化必然执行。
   // __byokStarted 防重入；构造首句时 logService 未赋值由 __byokLog 的 try/catch 保护。
 
-  // 注入的完整 WATCHER_METHODS 源码块 (v5 R10: 跨平台目录 / 动态母体建链 / 企业租户同步 / 5.x 原地热换标记与CN域归一 / Catalog 静默迁移 / 宿主续期双向回推 / 500ms 轮询 / 回执闭环)
+  // 注入的完整 WATCHER_METHODS 源码块 (v5 R11: 跨平台目录 / 动态母体建链 / 企业租户同步 / 5.x 原地热换标记与CN域归一 / Catalog 冲突自愈迁移 / 宿主续期双向回推 / Watcher PID 活性状态 / 500ms 轮询 / 回执闭环)
   // 注意：此处 marker 必须与 V5_MARKER 一致，否则自愈判定永远认为"未打补丁"而反复重打
   WATCHER_METHODS:
-    '/*__BYOK_V5_R10__*/' +
+    '/*__BYOK_V5_R11__*/' +
     '__byokLog(m){try{this.logService.info("[BYOK-SWITCH] "+m)}catch(_){}}' +
     '__byokDir(k){try{const pm=globalThis.__byokPath;if(!pm)return "";const h=process.env.HOME||process.env.USERPROFILE||"";const mac=process.platform==="darwin";const win=process.platform==="win32";if(k==="data"){if(mac)return pm.join(h,"Library","Application Support");if(!win)return process.env.XDG_CONFIG_HOME||pm.join(h,".config");return process.env.APPDATA||pm.join(h,"AppData","Roaming")}if(mac)return pm.join(h,"Library","Application Support");if(!win)return process.env.XDG_DATA_HOME||pm.join(h,".local","share");return process.env.LOCALAPPDATA||pm.join(h,"AppData","Local")}catch(e){return ""}}' +
     '__byokWriteTokenSync(s){try{const fs=globalThis.__byokFs,pm=globalThis.__byokPath;if(!fs||!pm||!s||!s.account||!s.auth)return;const uid=String(s.account.uid||s.account.id||"").trim();const at=String(s.auth.accessToken||s.token||"").trim();const rt=String(s.auth.refreshToken||s.refreshToken||"").trim();if(!uid||(!at&&!rt))return;const d=this.__byokDir("data");if(!d)return;const f=pm.join(d,"CodeBuddy CN","byok-token-sync.json");const t=f+".tmp_"+Date.now()+"_"+Math.random().toString(36).slice(2,6);const p={uid,enterpriseId:String(s.account.enterpriseId||"").trim(),accessToken:at,refreshToken:rt,expiresAt:Number(s.auth.expiresAt||s.expiresAt||0),lastRefreshTime:Number(s.auth.lastRefreshTime||Date.now()),domain:String(s.auth.domain||s.domain||"www.codebuddy.cn"),syncedAt:Date.now()};try{fs.writeFileSync(t,JSON.stringify(p),"utf8");fs.renameSync(t,f)}finally{try{if(fs.existsSync(t))fs.unlinkSync(t)}catch(_){}}}catch(_){}}' +
@@ -336,15 +338,19 @@ export const PATCH_V5 = {
     'if(!cs||cs._sessions||typeof cs.catalog!=="function")return;' +
     'const cat=await cs.catalog();' +
     'if(!cat||typeof cat.withImmediateTransaction!=="function")return;' +
-    'let changed=0;' +
+    'let changed=0,srcConflicts=0;' +
     'await cat.withImmediateTransaction(async tx=>{' +
     'const r1=await tx.run("UPDATE conversations SET user_id=? WHERE user_id!=?",[nextUid,nextUid]);' +
     'changed=Number(r1&&r1.changes||0);' +
-    'try{await tx.run("UPDATE OR IGNORE conversation_runtime_sources SET user_id=? WHERE user_id!=?",[nextUid,nextUid])}catch(_){}' +
+    'try{' +
+    'await tx.run("UPDATE OR IGNORE conversation_runtime_sources SET user_id=? WHERE user_id!=?",[nextUid,nextUid]);' +
+    'const rc=await tx.run("DELETE FROM conversation_runtime_sources WHERE user_id!=? AND EXISTS (SELECT 1 FROM conversation_runtime_sources cur WHERE cur.user_id=? AND cur.authority=conversation_runtime_sources.authority AND cur.provider=conversation_runtime_sources.provider AND cur.runtime_session_id=conversation_runtime_sources.runtime_session_id)",[nextUid,nextUid]);' +
+    'srcConflicts=Number(rc&&rc.changes||0);' +
+    '}catch(_){}' +
     'try{await tx.run("UPDATE OR IGNORE catalog_applied_events SET user_id=? WHERE user_id!=?",[nextUid,nextUid])}catch(_){}' +
     '});' +
     'catalogRef=cat;catalogChanged=changed;' +
-    'this.__byokLog("migrated "+changed+" catalog sessions to uid="+nextUid);' +
+    'this.__byokLog("migrated "+changed+" catalog sessions to uid="+nextUid+(srcConflicts>0?" (deduped "+srcConflicts+" runtime_source conflicts)":""));' +
     '}catch(e){this.__byokLog("catalog sync err "+(e&&e.message||e))}' +
     '};' +
     'try{this.storeSession(s).then(()=>migrateCatalog().then(()=>{done();this.__byokReceipt({ok:!0,uid:s.account.uid,ts:ts})})).catch(e=>{this.__byokLog("store fail "+e.message);this.__byokReceipt({ok:!1,uid:s.account.uid,ts:ts,err:"store_fail: "+e.message})})}' +
@@ -360,6 +366,7 @@ export const PATCH_V5 = {
     'fs=fm.default||fm;path=pm.default||pm;' +
     'globalThis.__byokFs=fs;globalThis.__byokPath=path;' +
     'dgw("boot");' +
+    'try{const sf=path.join(this.__byokDir("data"),"CodeBuddy CN","byok-watcher-state.json");const st=sf+".tmp_"+Date.now();fs.writeFileSync(st,JSON.stringify({pid:process.pid,marker:"V5_R11",startedAt:Date.now()}),"utf8");fs.renameSync(st,sf)}catch(_){}' +
     'const f=path.join(this.__byokDir("data"),"CodeBuddy CN","byok-switch.json");' +
     'dgw("watch "+f);' +
     'this.__byokLog("watcher on "+f);' +

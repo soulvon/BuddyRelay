@@ -270,8 +270,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       if (res.needsFullRestart) { await this.promptFullRestart(); return; }
       if (res.success) {
         if (target.uid) { try { acquireLock(target.uid); } catch {} this.options?.onActiveSwitched?.(target.uid); }
+        if (vscode.env.remoteName) {
+          void Promise.resolve(vscode.commands.executeCommand('codebuddy.agentCraft.setRemoteDiscoveryStatus', { status: 'available' })).catch(() => {});
+        }
         if (this.modelQuotaService) void this.modelQuotaService.syncAccount(target, this.store).then((r) => { if (r.ok || r.unauthorized) this.schedulePostState(50); }).catch(() => {});
         this.sendNotify('success', t('msg.switched', label));
+      } else if (res.error === 'UNSUPPORTED_HOST') {
+        this.sendNotify('error', res.message);
       } else if (res.error === 'TOKEN_EXPIRED') {
         this.schedulePostState(20);
         this.notifySwitchFailure(res.message, res.detail);
@@ -329,8 +334,34 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     await vscode.commands.executeCommand('workbench.action.quit');
   }
 
+  private collectRestoreWorkspaceArgs(): string[] {
+    try {
+      const mode = String(vscode.workspace.getConfiguration('window').get<string>('restoreWindows', 'all') || '').toLowerCase();
+      // 默认 all/folders/preserve 由宿主原生恢复全部已开窗口；仅当用户显式禁用 window.restoreWindows=none 时透传当前工作区，防单参覆盖多窗恢复
+      if (mode !== 'none') return [];
+      const wsFile = vscode.workspace.workspaceFile;
+      if (wsFile) {
+        return wsFile.scheme === 'file' ? [wsFile.fsPath] : ['--file-uri', wsFile.toString()];
+      }
+      const folders = vscode.workspace.workspaceFolders || [];
+      const args: string[] = [];
+      for (const f of folders) {
+        if (f.uri.scheme === 'file') args.push(f.uri.fsPath);
+        else args.push('--folder-uri', f.uri.toString());
+      }
+      return args;
+    } catch {
+      return [];
+    }
+  }
+
   private spawnRestartHelper(): void {
-    try { spawnIdeRestartHelper(this._relayDir || PATHS.RELAY_DIR); } catch {}
+    try {
+      spawnIdeRestartHelper(this._relayDir || PATHS.RELAY_DIR, {
+        appRoot: vscode.env.appRoot,
+        restoreArgs: this.collectRestoreWorkspaceArgs()
+      });
+    } catch {}
   }
 
   public static collectRestartWaitPids(ppid: number = process.ppid, env: NodeJS.ProcessEnv = process.env): number[] { return collectRestartWaitPids(env, process.pid, ppid); }
@@ -365,6 +396,38 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     });
   }
 
+  /** 若 OAuth 登录/重新授权更新的是当前活跃账号，自动将崭新 Token 实时推送至运行中宿主（根治池内已换新但宿主仍发旧死 Token 报 401） */
+  private async syncActiveHostAfterAuth(account: CodeBuddyAccount, successKey: string, syncedKey: string): Promise<void> {
+    const label = this.displayLabel(account);
+    const active = this.store.getActive();
+    const isCurrentActive = Boolean(active && (active.id === account.id || (active.uid && active.uid === account.uid)));
+    if (!isCurrentActive) {
+      this.sendNotify('success', t(successKey, label));
+      return;
+    }
+    try {
+      const res = await this.switcher.switchAccount(account, this.store);
+      if (res.needsElevation && res.elevationPlan) {
+        this.sendNotify('success', t(successKey, label));
+        await this.promptElevationAndApply(res.elevationPlan, account);
+        return;
+      }
+      if (res.needsFullRestart) {
+        this.sendNotify('success', t(successKey, label));
+        await this.promptFullRestart();
+        return;
+      }
+      if (res.success) {
+        if (vscode.env.remoteName) {
+          void Promise.resolve(vscode.commands.executeCommand('codebuddy.agentCraft.setRemoteDiscoveryStatus', { status: 'available' })).catch(() => {});
+        }
+        this.sendNotify('success', t(syncedKey, label));
+        return;
+      }
+    } catch { /* 宿主同步异常不掩盖重授权入池成功 */ }
+    this.sendNotify('success', t(successKey, label));
+  }
+
   public async handleAddAccountOAuth(): Promise<void> {
     if (this.isOperating) return;
     await this.withOperating(t('msg.requestingOAuth'), 'err.oauthFailed', async () => {
@@ -372,7 +435,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         domain: detectHostEdition(),
         onAuthUrl: (url) => { vscode.env.openExternal(vscode.Uri.parse(url)); this.setOperating(true, t('msg.oauthPageOpened')); }
       });
-      this.sendNotify('success', t('msg.oauthSuccess', this.displayLabel(account)));
+      await this.syncActiveHostAfterAuth(account, 'msg.oauthSuccess', 'msg.reauthDoneSynced');
       this._view?.webview.postMessage({ command: 'closeAddAccountModal' });
       this.checkinService.syncAccountStatus(account, this.store).catch(() => {});
     });
@@ -406,7 +469,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
       });
       if (this.pendingOAuthSession !== session) return;
       this.pendingOAuthSession = null;
-      this.sendNotify('success', t('msg.oauthSuccess', this.displayLabel(account)));
+      await this.syncActiveHostAfterAuth(account, 'msg.oauthSuccess', 'msg.reauthDoneSynced');
       this._view?.webview.postMessage({ command: 'closeAddAccountModal' });
       this.checkinService.syncAccountStatus(account, this.store).catch(() => {});
     } catch (err: any) {
@@ -574,7 +637,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         domain: target.domain || detectHostEdition(),
         onAuthUrl: (url) => { vscode.env.openExternal(vscode.Uri.parse(url)); this.sendNotify('success', t('msg.reauthPageOpened')); }
       });
-      this.sendNotify('success', t('msg.reauthDone', this.displayLabel(refreshed)));
+      await this.syncActiveHostAfterAuth(refreshed, 'msg.reauthDone', 'msg.reauthDoneSynced');
     });
   }
 

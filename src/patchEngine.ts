@@ -6,6 +6,7 @@ import * as vm from 'vm';
 import * as child_process from 'child_process';
 import { PATHS, PATCH_V5 } from './constants';
 import { atomicWriteFileSync } from './atomicFile';
+import { getHostAppName, isSupportedCodeBuddyHost } from './host';
 import { t } from './i18n';
 import {
   CompanionCopyItem, CompanionHealSummary, checkCompanionPatches, healCompanionPatches, restoreCompanionPatches
@@ -590,6 +591,9 @@ export class PatchEngine {
 
   /** 检查并自愈 main.js Patch v5 + 5.x 配套热换凭证补丁（命中健康 stat 缓存免读盘瞬返） */
   public healPatch(targetPath?: string): PatchApplyResult {
+    if (!targetPath && !this.customMainJsPath && !isSupportedCodeBuddyHost()) {
+      return patchFail('', t('sw.unsupportedHost', getHostAppName()), 'UNSUPPORTED_HOST');
+    }
     const mainPath = targetPath || this.locateMainJs();
     if (!mainPath || !fs.existsSync(mainPath)) return patchFail(mainPath || '', t('sw.cannotLocate'), 'MAIN_JS_NOT_FOUND');
 

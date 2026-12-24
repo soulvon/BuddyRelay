@@ -17,6 +17,7 @@ import { ModelQuotaService } from './modelQuotaService';
 import { SchedulerCoordinator } from './schedulerCoordinator';
 import { TokenLedger } from './tokenLedger';
 import { formatAccountLabel } from './importExportService';
+import { getHostAppName, isSupportedCodeBuddyHost } from './host';
 import { t, initI18n, watchLocaleConfig, onLangChange } from './i18n';
 
 let reconcileTimer: NodeJS.Timeout | null = null;
@@ -103,6 +104,10 @@ export async function activate(context: vscode.ExtensionContext) {
 }
 
 function runStartupHealing(switcher: SeamlessSwitcher, store: AccountStore, sidebarProvider: SidebarProvider, pendingStartupTs: number | null): void {
+  if (!isSupportedCodeBuddyHost()) {
+    void vscode.window.showWarningMessage(t('sw.unsupportedHost', getHostAppName()));
+    return;
+  }
   try {
     const patchRes = switcher.healPatch();
     if (patchRes.success && patchRes.repatched) void sidebarProvider.promptNativeRestart(t('sw.restartHint'));
@@ -164,8 +169,18 @@ function registerCommands(context: vscode.ExtensionContext, store: AccountStore,
         const res = await switcher.switchAccount(target, store);
         if (res.needsElevation && res.elevationPlan) { await sidebarProvider.promptElevationAndApply(res.elevationPlan, target); return; }
         if (res.needsFullRestart) { await sidebarProvider.promptFullRestart(); return; }
-        if (res.success) { if (target.uid) acquireLock(target.uid); autoSwitcherInstance?.noteManualSwitch(); sidebarProvider.sendNotify('success', t('msg.switched', label)); }
-        else sidebarProvider.notifySwitchFailure(t('msg.switchFailed', res.message), res.detail);
+        if (res.success) {
+          if (target.uid) acquireLock(target.uid);
+          if (vscode.env.remoteName) {
+            void Promise.resolve(vscode.commands.executeCommand('codebuddy.agentCraft.setRemoteDiscoveryStatus', { status: 'available' })).catch(() => {});
+          }
+          autoSwitcherInstance?.noteManualSwitch();
+          sidebarProvider.sendNotify('success', t('msg.switched', label));
+        } else if (res.error === 'UNSUPPORTED_HOST') {
+          void vscode.window.showWarningMessage(res.message);
+        } else {
+          sidebarProvider.notifySwitchFailure(t('msg.switchFailed', res.message), res.detail);
+        }
       });
     }],
     ['buddy-relay.checkin', () => sidebarProvider.handleBatchCheckin()],

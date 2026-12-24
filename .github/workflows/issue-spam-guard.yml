@@ -1,0 +1,65 @@
+name: Issue Comment Anti-Phishing Guard
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  issues: write
+
+jobs:
+  guard-clickfix:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.comment.author_association != 'OWNER' &&
+      github.event.comment.author_association != 'MEMBER' &&
+      github.event.comment.author_association != 'COLLABORATOR'
+    steps:
+      - name: Detect ClickFix / PowerShell phishing payload
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = String(context.payload.comment?.body || '');
+            const nodeId = context.payload.comment?.node_id;
+            if (!body || !nodeId) return;
+
+            // High-confidence ClickFix / InfoStealer indicators in issue comments
+            const hasDownloadExec =
+              /\b(iex|invoke-expression)\b[\s\S]{0,160}\b(irm|iwr|invoke-restmethod|invoke-webrequest|downloadstring)\b/i.test(body) ||
+              /\b(irm|iwr|invoke-restmethod|invoke-webrequest)\b[\s\S]{0,160}\|\s*(iex|invoke-expression)\b/i.test(body) ||
+              /\b(curl|wget)\b[^\n]{0,180}\|\s*(sh|bash|zsh)\b/i.test(body) && /\.(sbs|top|xyz|click|cfd|icu)\b/i.test(body);
+            const hasObfuscatedFormatDomain =
+              /["'][^"']{1,30}\{0\}[^"']{0,30}["']\s*-f\s*["']/i.test(body) &&
+              /\b(iex|irm|powershell|cmd|mshta)\b/i.test(body);
+            const hasKnownBadTldCradle =
+              /\b(powershell|pwsh|mshta|wscript|cscript)\b[\s\S]{0,200}\.(sbs|cfd|icu)\b/i.test(body);
+
+            if (!hasDownloadExec && !hasObfuscatedFormatDomain && !hasKnownBadTldCradle) {
+              core.info('Comment passed ClickFix phishing check.');
+              return;
+            }
+
+            core.warning(`Suspicious ClickFix payload detected in comment ${context.payload.comment.id} by @${context.payload.comment.user?.login}`);
+
+            await github.graphql(
+              `mutation($id: ID!) {
+                minimizeComment(input: { subjectId: $id, classifier: SPAM }) {
+                  minimizedComment { isMinimized minimizedReason }
+                }
+              }`,
+              { id: nodeId }
+            );
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: [
+                '⚠️ **自动安全拦截提醒**',
+                '',
+                '上方评论因包含高危远程脚本执行命令特征（常见于 GitHub Issue 区的 ClickFix 钓鱼木马），已被仓库自动折叠隐藏。',
+                '',
+                '- **BuddyRelay 维护者绝不会在评论区要求用户粘贴运行外部 `iex` / `irm` / `curl | bash` 命令。**',
+                '- 请勿执行任何来自非官方维护者账号的终端修复命令；所有正式修复均通过 [Releases](https://github.com/soulvon/BuddyRelay/releases) 与 Open VSX 官方扩展市场发布。'
+              ].join('\n')
+            });

@@ -658,19 +658,19 @@ async function main() {
       );
       const nwReport = res1.companionSummary?.reports.find((r) => r.id === 'native_chat_worker');
       check(
-        '真实 CodeBuddy 5.1.0 全部 3 个配套文件（含 Worker 全部 7 项子补丁）注入且语法校验 100% 通过',
+        '真实 CodeBuddy 5.1.0 全部 3 个配套文件（含 Worker 全部 8 项子补丁）注入且语法校验 100% 通过',
         res1.companionSummary?.detectedCount === 3 &&
         res1.companionSummary?.activeCount === 3 &&
         res1.companionSummary?.repatchedCount === 3 &&
-        nwReport?.detail === 'provision_token_sync+shared_harness_group+mcp_keepalive+keep_tabs_on_inplace+product_reprovision_fast+memory_identity_scope+computer_use_scope',
+        nwReport?.detail === 'provision_token_sync+shared_harness_group+mcp_keepalive+keep_tabs_on_inplace+product_reprovision_fast+memory_identity_scope+computer_use_scope+remote_discovery_authority_ci',
         JSON.stringify(res1.companionSummary)
       );
 
-      // 模拟旧版 V2 已落盘场景 -> 升级至 V3 自动借 .byok-origin 无损覆写
+      // 模拟旧版 V2 已落盘场景 -> 升级至 V4 自动借 .byok-origin 无损覆写
       fs.writeFileSync(mWorker, '/*__BYOK_HOTSWAP_V2__*/\n' + cleanWorkerSrc, 'utf8');
       const upRes = peReal.healPatch(mMain);
       check(
-        '旧版 HOTSWAP_V2 自动借 .byok-origin 无损升级至 V3',
+        '旧版 HOTSWAP_V2 自动借 .byok-origin 无损升级至 V4',
         upRes.success && upRes.companionSummary?.repatchedCount === 1 && fs.readFileSync(mWorker, 'utf8').includes(COMPANION_HOTSWAP_MARKER),
         JSON.stringify(upRes.companionSummary)
       );
@@ -871,6 +871,130 @@ async function main() {
       rejectServer.close();
       syncPool.dispose();
     }
+
+    // ── 8. v1.4.18 Issue #11/#7/#6/#8 专项回归 ──
+    console.log('\n[测试 8/8] v1.4.18 回归：图灵盾设备头 / 重授权推宿主 / Watcher PID 活性 / WSL 远程大小写 / 非 CodeBuddy 宿主拦截');
+    const { isSupportedCodeBuddyHost } = require(path.join(ROOT, 'out', 'host.js'));
+    const { buildRestartHelperSource, resolveHostGuiExecutable } = require(path.join(ROOT, 'out', 'restartHelper.js'));
+
+    // 8a. #11 OAuthService 图灵盾 X-Device-Token 与 deviceReportHeaders 透传 + 异常优雅降级
+    const seenAuthHeaders = [];
+    const dtServer = http.createServer((req, res) => {
+      seenAuthHeaders.push({ url: req.url, headers: { ...req.headers } });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url.startsWith('/v2/plugin/auth/state')) {
+        res.end(JSON.stringify({ code: 0, msg: 'ok', data: { state: 'st-dt-1', authUrl: 'https://example.test/auth' } }));
+      } else if (req.url.startsWith('/v2/plugin/auth/token/refresh')) {
+        res.end(JSON.stringify({ code: 0, msg: 'ok', data: { accessToken: 'at-ref', refreshToken: 'rt-ref', expiresIn: 7200 } }));
+      } else if (req.url.startsWith('/v2/plugin/auth/token')) {
+        res.end(JSON.stringify({ code: 0, msg: 'ok', data: { accessToken: 'at-new', refreshToken: 'rt-new', expiresIn: 7200, domain: 'www.codebuddy.cn' } }));
+      } else {
+        res.end(JSON.stringify({ code: 0, msg: 'ok', data: {} }));
+      }
+    });
+    await new Promise((resolve) => dtServer.listen(0, '127.0.0.1', resolve));
+    const dtPort = dtServer.address().port;
+    try {
+      const oauthDt = new OAuthService(`http://127.0.0.1:${dtPort}`, {
+        rejectedStorePath: path.join(tmpDir, 'dt-rej.json'),
+        deviceTokenProvider: async (req) => ({
+          'X-Device-Token': `ts-${req.kind}-${req.state || req.enterpriseId || 'personal'}`,
+          'X-Ignored-Header': 'must-be-filtered'
+        })
+      });
+      await oauthDt.createAuthState('ide');
+      await oauthDt.pollToken('st-dt-1', { timeoutMs: 3000, intervalMs: 50 });
+      await oauthDt.refreshAccessToken('rt-old-1', undefined, 'ent-99');
+
+      const stateReq = seenAuthHeaders.find((r) => r.url.includes('/auth/state'));
+      const tokenReq = seenAuthHeaders.find((r) => r.url.includes('/auth/token?'));
+      const refreshReq = seenAuthHeaders.find((r) => r.url.includes('/auth/token/refresh'));
+      check(
+        '#11 OAuth auth/state + auth/token + refresh 透传图灵盾 X-Device-Token 与设备身份头并过滤非法键',
+        Boolean(
+          stateReq?.headers['x-device-id'] &&
+          stateReq?.headers['x-client-platform'] &&
+          tokenReq?.headers['x-device-token'] === 'ts-auth-token-st-dt-1' &&
+          !tokenReq?.headers['x-ignored-header'] &&
+          refreshReq?.headers['x-device-token'] === 'ts-refresh-ent-99' &&
+          refreshReq?.headers['x-device-id']
+        ),
+        JSON.stringify({ state: stateReq?.headers, token: tokenReq?.headers, refresh: refreshReq?.headers })
+      );
+
+      // 图灵盾命令抛错时绝不阻断认证
+      const oauthFallback = new OAuthService(`http://127.0.0.1:${dtPort}`, {
+        rejectedStorePath: path.join(tmpDir, 'dt-rej2.json'),
+        deviceTokenProvider: async () => { throw new Error('command not found'); }
+      });
+      const fbTok = await oauthFallback.refreshAccessToken('rt-old-2');
+      check('#11 图灵盾命令缺失或抛错时静默降级不阻断 Token 刷新', fbTok.accessToken === 'at-ref', JSON.stringify(fbTok));
+    } finally {
+      dtServer.close();
+    }
+
+    // 8b. #7 Watcher PID 状态文件优先判定活性 + restartHelper 支持 restoreArgs 与主程序 exe 推导
+    const wDir = path.join(tmpDir, 'watcher-pid-test');
+    fs.mkdirSync(wDir, { recursive: true });
+    const wMain = path.join(wDir, 'main.js');
+    const wLog = path.join(wDir, 'byok-watcher.log');
+    const wState = path.join(wDir, 'byok-watcher-state.json');
+    fs.writeFileSync(wMain, SAMPLE_CLEAN_MAIN_5X, 'utf8');
+    // 故意把旧 log 改成比 main.js 早 10 分钟，模拟长期未写日志
+    fs.writeFileSync(wLog, 'old boot\n', 'utf8');
+    const oldDate = new Date(Date.now() - 600_000);
+    fs.utimesSync(wLog, oldDate, oldDate);
+    fs.writeFileSync(wState, JSON.stringify({ pid: process.pid, marker: PATCH_V5.REVISION, startedAt: Date.now() }), 'utf8');
+    const swPid = new SeamlessSwitcher({ mainJsPath: wMain });
+    const aliveByPid = swPid.isWatcherAlive(wMain, wLog);
+    // 换成死 PID 后应回落为 false
+    fs.writeFileSync(wState, JSON.stringify({ pid: 9999999, marker: PATCH_V5.REVISION, startedAt: Date.now() }), 'utf8');
+    const deadByPid = swPid.isWatcherAlive(wMain, wLog);
+    const helperSrc = buildRestartHelperSource(path.join(wDir, 'restart.log'));
+    const fakeAppDir = path.join(tmpDir, 'fake-cb', 'resources', 'app');
+    fs.mkdirSync(fakeAppDir, { recursive: true });
+    const fakeGuiExe = path.join(tmpDir, 'fake-cb', 'CodeBuddy CN.exe');
+    fs.writeFileSync(fakeGuiExe, '', 'utf8');
+    const resolvedGui = process.platform === 'win32'
+      ? resolveHostGuiExecutable('C:\\Windows\\node.exe', fakeAppDir) === fakeGuiExe
+      : typeof resolveHostGuiExecutable(process.execPath, fakeAppDir) === 'string';
+    check(
+      '#7 Watcher 活 PID 状态文件消除 mtime 误判重启，且 restartHelper 透传 restoreArgs 与主程序推导',
+      aliveByPid === true && deadByPid === false && helperSrc.includes('extraArgs') && helperSrc.includes('maxAttempts = 4') && resolvedGui,
+      JSON.stringify({ aliveByPid, deadByPid, resolvedGui })
+    );
+
+    // 8c. #6 WSL 远程工作区 authority 大小写无关校验 + V5_R11 catalog runtime_sources 冲突清理
+    const sampleWslWorker = `${SAMPLE_NATIVE_WORKER}\nfunction rCe(e){return e}function checkWsl(n,auth){let s=!1;try{let w=new URL(n??"");s=auth===void 0?w.protocol==="file:"&&w.host==="":w.protocol==="vscode-remote:"&&rCe(w.host)===auth}catch{}return s}\nclass WslHost{constructor(auth){this.options={authority:auth}}ok(n){let s=!1;try{let w=new URL(n??"");s=this.options.authority===void 0?w.protocol==="file:"&&w.host==="":w.protocol==="vscode-remote:"&&rCe(w.host)===this.options.authority}catch{}return s}}`;
+    const wslRes = transformNativeChatWorker(sampleWslWorker);
+    let wslCasePass = false;
+    if (wslRes.ok) {
+      const sbWsl = { URL, String, JSON, Boolean, globalThis: {} };
+      sbWsl.globalThis = sbWsl;
+      vm.runInNewContext(`${wslRes.patched}\nglobalThis.__WslHost = WslHost;`, sbWsl);
+      const h = new sbWsl.__WslHost('wsl+Ubuntu-22.04');
+      wslCasePass = h.ok('vscode-remote://wsl+Ubuntu-22.04/home/user/proj') === true && h.ok('vscode-remote://wsl+Debian/home/user/proj') === false;
+    }
+    check(
+      '#6 WSL 远程 authority 大小写无关热修（wsl+Ubuntu-22.04 经 URL 小写化不再报 unverified-workspace-source）+ V5_R11 runtime_sources 冲突清理',
+      wslRes.ok &&
+      wslRes.applied.includes('remote_discovery_authority_ci') &&
+      wslCasePass &&
+      PATCH_V5.WATCHER_METHODS.includes('byok-watcher-state.json') &&
+      PATCH_V5.WATCHER_METHODS.includes('DELETE FROM conversation_runtime_sources'),
+      JSON.stringify({ ok: wslRes.ok, applied: wslRes.ok ? wslRes.applied : wslRes.reason, wslCasePass })
+    );
+
+    // 8d. #8 非 CodeBuddy 宿主前置识别拦截
+    check(
+      '#8 非 CodeBuddy 宿主拦截：拒绝 Visual Studio Code / Cursor，放行 CodeBuddy CN / WorkBuddy / 离线空串',
+      isSupportedCodeBuddyHost('Visual Studio Code') === false &&
+      isSupportedCodeBuddyHost('Cursor') === false &&
+      isSupportedCodeBuddyHost('CodeBuddy CN') === true &&
+      isSupportedCodeBuddyHost('WorkBuddy Code CN') === true &&
+      isSupportedCodeBuddyHost('CodeBuddy') === true &&
+      isSupportedCodeBuddyHost('') === true
+    );
   } finally {
     if (prevMasterEnv === undefined) delete process.env.BUDDYRELAY_MASTER_KEY_FILE;
     else process.env.BUDDYRELAY_MASTER_KEY_FILE = prevMasterEnv;

@@ -3,7 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { atomicWriteFileSync } from './atomicFile';
 
-export const COMPANION_HOTSWAP_MARKER = '/*__BYOK_HOTSWAP_V3__*/';
+export const COMPANION_HOTSWAP_MARKER = '/*__BYOK_HOTSWAP_V4__*/';
 const hasAnyCompanionMarker = (src: string): boolean => src.includes('/*__BYOK_HOTSWAP_V');
 const normDomExpr = (expr: string): string =>
   `((_d=>{const _s=String(_d||"").trim().toLowerCase().replace(/^https?:\\/\\//,"").replace(/\\/.*$/,"");return!_s||_s==="www.codebuddy.cn"||_s==="codebuddy.cn"||_s==="copilot.tencent.com"?"__cn__":_s})(${expr}))`;
@@ -228,6 +228,13 @@ export function transformNativeChatWorker(src: string): { ok: true; patched: str
       `${pre}${scopeExpr(tVar)}${mid}${scopeExpr(rrVar)}${post}`
     );
     applied.push('computer_use_scope');
+  }
+
+  // 3h. RemoteDiscoveryProvider WSL/SSH authority 大小写无关比对 — optional sub-anchor（根治 WSL 发行版名含大写字母如 wsl+Ubuntu 经 new URL() 小写化后报 unverified-workspace-source）
+  const remoteAuthRe = /(([A-Za-z_$][\w$]*)\.protocol==="vscode-remote:"&&)([A-Za-z_$][\w$]*\(\2\.host\))===(this\.options\.authority)/;
+  if (remoteAuthRe.test(out)) {
+    out = out.replace(remoteAuthRe, '$1String($3||"").toLowerCase()===String($4||"").toLowerCase()');
+    applied.push('remote_discovery_authority_ci');
   }
 
   return { ok: true, patched: `${COMPANION_HOTSWAP_MARKER}\n${out}`, applied };

@@ -1,9 +1,12 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { URL } from 'url';
 import { API_ENDPOINTS, DEFAULT_HEADERS, PATHS, getCodeBuddyBaseUrl } from './constants';
 import { atomicWriteJsonSync, readJsonFileSafe, withFileLockSync } from './atomicFile';
 import { buildEnterpriseHeaders, extractEnterpriseInfo, resolveDomainHost, resolveEnterprisePaymentType } from './domain';
+import { getVscodeSafe } from './host';
 import { computeTokenFingerprint, syncHostTokensToStore } from './hostTokenSync';
 import { httpRequest } from './httpClient';
 import { CodeBuddyAccount, AccountStore } from './accountStore';
@@ -79,6 +82,8 @@ async function withAsyncFileLock<T>(lockPath: string, fn: () => Promise<T>, time
 }
 
 export interface OAuthStateResult { state: string; authUrl: string; }
+export interface DeviceTokenRequest { kind: 'auth-token' | 'refresh'; state?: string; enterpriseId?: string; }
+export type DeviceTokenHeaderProvider = (req: DeviceTokenRequest) => Promise<Record<string, string>>;
 export interface OAuthTokenData {
   accessToken: string; refreshToken: string; tokenType: string; expiresIn: number;
   refreshExpiresIn?: number; domain?: string; scope?: string; sessionState?: string; [key: string]: any;
@@ -88,16 +93,99 @@ export interface OAuthAccountProfile {
   type?: string; enterpriseId?: string; enterpriseName?: string; uin?: string; [key: string]: any;
 }
 
-/** CodeBuddy 官方 OAuth 认证服务（CN / Intl 动态路由 + 一次性 RT 跨窗互斥锁与拒签黑名单） */
+const DEVICE_TOKEN_CMD = 'codebuddy.internal.deviceToken.getHeaders';
+const DEVICE_TOKEN_TIMEOUT_MS = 4500;
+const DEVICE_TOKEN_CACHE_TTL_MS = 25_000;
+
+function sanitizeAsciiHeader(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || !/^[\x20-\x7E]+$/.test(trimmed)) return undefined;
+  return trimmed.slice(0, maxLen);
+}
+
+/** 构造与 CodeBuddy 5.1.0 deviceReportHeaders.js 同口径的设备身份头 */
+export function collectDeviceReportHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const plat = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux';
+  headers['X-Client-Platform'] = plat;
+  const vs = getVscodeSafe();
+  const appName = sanitizeAsciiHeader(vs?.env?.appName, 128);
+  const appVer = sanitizeAsciiHeader(vs?.version, 64);
+  if (appVer) headers['X-Client-Version'] = appVer;
+  if (appName) headers['X-Client-Product'] = appName;
+
+  const rawMachine = sanitizeAsciiHeader(vs?.env?.machineId, 128);
+  const deviceId = (rawMachine && rawMachine !== 'someValue.machineId')
+    ? rawMachine
+    : crypto.createHash('sha256').update(`${os.hostname()}|${process.platform}|${os.arch()}`).digest('hex');
+  headers['X-Device-Id'] = deviceId;
+  headers['X-Channel-Device-Id'] = deviceId;
+
+  const host = String(os.hostname() || '').replace(/\.local$/i, '').trim().slice(0, 64);
+  if (host) headers['X-Device-Name'] = encodeURIComponent(host);
+  return headers;
+}
+
+/** 过滤图灵盾返回的设备令牌头，仅透传白名单 ASCII 安全键 */
+export function sanitizeDeviceTokenHeaders(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const rec = raw as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  const tok = sanitizeAsciiHeader(rec['X-Device-Token'], 4096);
+  if (tok) out['X-Device-Token'] = tok;
+  const err = sanitizeAsciiHeader(rec['X-Device-Token-Error'], 64);
+  if (err) out['X-Device-Token-Error'] = err;
+  return out;
+}
+
+/** 复用 CodeBuddy 5.1.0 内置图灵盾命令获取 X-Device-Token 头（旧版/离线环境静默降级 {}） */
+export async function fetchHostDeviceTokenHeaders(
+  req: DeviceTokenRequest,
+  timeoutMs: number = DEVICE_TOKEN_TIMEOUT_MS
+): Promise<Record<string, string>> {
+  const execCmd = getVscodeSafe()?.commands?.executeCommand;
+  if (typeof execCmd !== 'function') return {};
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    const payload = req.kind === 'auth-token'
+      ? { kind: 'auth-token', ...(req.state ? { state: req.state } : {}) }
+      : { kind: 'refresh', ...(req.enterpriseId ? { enterpriseId: req.enterpriseId } : {}) };
+    const result = await Promise.race([
+      Promise.resolve(execCmd(DEVICE_TOKEN_CMD, payload)),
+      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), timeoutMs); })
+    ]);
+    return sanitizeDeviceTokenHeaders(result);
+  } catch {
+    return {};
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** CodeBuddy 官方 OAuth 认证服务（CN / Intl 动态路由 + 5.1.0 图灵盾设备令牌桥接 + 一次性 RT 跨窗互斥锁与拒签黑名单） */
 export class OAuthService {
   private baseUrl: string;
   private rejectedFingerprints = new Set<string>();
   private inProcessLocks = new Map<string, Promise<unknown>>();
   private rejectedStorePath: string;
+  private deviceTokenProvider: DeviceTokenHeaderProvider;
 
-  constructor(baseUrl: string = API_ENDPOINTS.CODEBUDDY_CN_BASE, options?: { rejectedStorePath?: string }) {
+  constructor(
+    baseUrl: string = API_ENDPOINTS.CODEBUDDY_CN_BASE,
+    options?: { rejectedStorePath?: string; deviceTokenProvider?: DeviceTokenHeaderProvider }
+  ) {
     this.baseUrl = this.normalizeBase(baseUrl);
     this.rejectedStorePath = options?.rejectedStorePath || path.join(PATHS.RELAY_DIR, 'rejected-rt.json');
+    this.deviceTokenProvider = options?.deviceTokenProvider || fetchHostDeviceTokenHeaders;
+  }
+
+  private async resolveDeviceTokenHeaders(req: DeviceTokenRequest): Promise<Record<string, string>> {
+    try {
+      return sanitizeDeviceTokenHeaders(await this.deviceTokenProvider(req));
+    } catch {
+      return {};
+    }
   }
 
   private readSharedRejectedJtis(): Set<string> {
@@ -149,7 +237,11 @@ export class OAuthService {
     const base = this.resolveBaseUrl(domain);
     const res = await httpRequest<{ code: number; msg: string; data?: { state: string; authUrl: string } }>(
       `${base}${API_ENDPOINTS.OAUTH_STATE}?platform=${encodeURIComponent(platform)}`,
-      { method: 'POST', headers: { 'Content-Type': 'application/json', ...DEFAULT_HEADERS.NO_AUTH_HEADERS }, body: {}, timeout: 10000, retries: 1 }
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...DEFAULT_HEADERS.NO_AUTH_HEADERS, ...collectDeviceReportHeaders() },
+        body: {}, timeout: 10000, retries: 1
+      }
     );
     if (res.status !== 200 || res.data?.code !== 0 || !res.data.data?.state) throw new Error(t('err.oauthStateFailed', JSON.stringify(res.data)));
     return { state: res.data.data.state, authUrl: res.data.data.authUrl };
@@ -164,12 +256,19 @@ export class OAuthService {
     const startTime = Date.now();
     const base = this.resolveBaseUrl(options?.domain);
     const tokenUrl = `${base}${API_ENDPOINTS.OAUTH_TOKEN}?state=${encodeURIComponent(state)}`;
+    const deviceReport = collectDeviceReportHeaders();
+    let cachedDeviceToken: { at: number; headers: Record<string, string> } | null = null;
 
     while (Date.now() - startTime < timeout) {
       if (options?.abortSignal?.aborted) throw new Error(t('err.oauthPollAborted'));
       try {
+        if (!cachedDeviceToken || Date.now() - cachedDeviceToken.at >= DEVICE_TOKEN_CACHE_TTL_MS) {
+          cachedDeviceToken = { at: Date.now(), headers: await this.resolveDeviceTokenHeaders({ kind: 'auth-token', state }) };
+        }
         const res = await httpRequest<{ code: number; msg: string; data?: Record<string, any> }>(tokenUrl, {
-          method: 'GET', headers: { ...DEFAULT_HEADERS.NO_AUTH_HEADERS }, timeout: 8000, retries: 0
+          method: 'GET',
+          headers: { ...DEFAULT_HEADERS.NO_AUTH_HEADERS, ...deviceReport, ...cachedDeviceToken.headers },
+          timeout: 8000, retries: 0
         });
         if (res.status === 200 && res.data?.code === 0 && res.data.data) {
           const d = res.data.data;
@@ -279,12 +378,17 @@ export class OAuthService {
     }
     const base = this.resolveBaseUrl(domain);
     const dom = resolveDomainHost(domain, base);
+    const deviceTokenHeaders = await this.resolveDeviceTokenHeaders({ kind: 'refresh', enterpriseId });
     // 一次性轮换 RT 严禁 retries > 0：若首次服务端已消费并轮换，重试重放旧 RT 会直接触发 Keycloak Reuse Detection 吊销整条会话家族
     const res = await httpRequest<{ code: number; msg: string; data?: Record<string, any> }>(
       `${base}${API_ENDPOINTS.OAUTH_REFRESH}`,
       {
         method: 'POST',
-        headers: { 'X-Refresh-Token': refreshToken, 'X-Auth-Refresh-Source': 'plugin', 'X-Domain': dom, ...buildEnterpriseHeaders(enterpriseId), 'Content-Type': 'application/json' },
+        headers: {
+          'X-Refresh-Token': refreshToken, 'X-Auth-Refresh-Source': 'plugin', 'X-Domain': dom,
+          ...buildEnterpriseHeaders(enterpriseId), ...collectDeviceReportHeaders(), ...deviceTokenHeaders,
+          'Content-Type': 'application/json'
+        },
         body: {}, retries: 0
       }
     );

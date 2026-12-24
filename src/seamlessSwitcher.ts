@@ -376,8 +376,10 @@ export class SeamlessSwitcher {
     const emptyJunction = juncResult(false, '', '', t('sw.patchHealFailed'));
     const patchResult = this.healPatch();
     if (!patchResult.success) {
-      return switchFail(account, patchResult, emptyJunction,
-        patchResult.needsElevation ? patchResult.message : t('sw.patchInjectFailed', patchResult.message),
+      const msg = (patchResult.needsElevation || patchResult.error === 'UNSUPPORTED_HOST')
+        ? patchResult.message
+        : t('sw.patchInjectFailed', patchResult.message);
+      return switchFail(account, patchResult, emptyJunction, msg,
         { needsElevation: patchResult.needsElevation, elevationPlan: patchResult.elevationPlan, error: patchResult.error, detail: patchResult.detail });
     }
     const freshCheck = await this.ensureFreshTokenForSwitch(account, store);
@@ -396,7 +398,9 @@ export class SeamlessSwitcher {
       return switchFail(account, patchResult, junctionResult, t('sw.repatchPending', label), { needsFullRestart: true, error: 'NEEDS_FULL_RESTART' });
     }
 
-    const receipt = await this.waitForSwitchReceipt(cmdTs, this.isWatcherAlive(patchResult.mainJsPath) ? 8000 : 400, account.uid);
+    const watcherLikelyAlive = this.isWatcherAlive(patchResult.mainJsPath);
+    // 即使 mtime/state 暂时判定未就绪，也至少等待 2500ms（覆盖 500ms/2000ms 轮询周期），防止活 watcher 被 400ms 误杀踢进完整重启
+    const receipt = await this.waitForSwitchReceipt(cmdTs, watcherLikelyAlive ? 8000 : 2500, account.uid);
     if (receipt.legacyHost) {
       await this.writeSwitchCommand(account);
       return switchFail(account, patchResult, junctionResult, t('sw.restartToComplete', label), { receipt, needsFullRestart: true, error: 'NEEDS_FULL_RESTART' });
@@ -416,7 +420,24 @@ export class SeamlessSwitcher {
 
   public isWatcherAlive(mainPath: string, logOverridePath?: string): boolean {
     const logPath = logOverridePath || path.join(PATHS.CODEBUDDY_APPDATA_DIR, 'byok-watcher.log');
-    try { return fs.statSync(logPath).mtimeMs >= fs.statSync(mainPath).mtimeMs - 1000; }
+    let mainMtimeMs = 0;
+    try { mainMtimeMs = fs.statSync(mainPath).mtimeMs; } catch { return false; }
+
+    // 优先验证主进程写入的 PID 活性状态文件（不因日志静止或单次文件系统时间抖动误判）
+    const statePath = path.join(path.dirname(logPath), 'byok-watcher-state.json');
+    const stateRes = readJsonFileSafe<{ pid?: number; marker?: string; startedAt?: number }>(statePath);
+    if (stateRes.status === 'ok' && stateRes.data) {
+      const pid = Number(stateRes.data.pid || 0);
+      const startedAt = Number(stateRes.data.startedAt || 0);
+      if (Number.isInteger(pid) && pid > 1 && startedAt >= mainMtimeMs - 2000) {
+        let pidAlive = false;
+        try { process.kill(pid, 0); pidAlive = true; } catch (e: any) { pidAlive = e?.code === 'EPERM'; }
+        const markerOk = !stateRes.data.marker || stateRes.data.marker === PATCH_V5.REVISION || stateRes.data.marker === PATCH_V5.V5_MARKER;
+        if (pidAlive && markerOk) return true;
+      }
+    }
+
+    try { return fs.statSync(logPath).mtimeMs >= mainMtimeMs - 1000; }
     catch { return false; }
   }
 
