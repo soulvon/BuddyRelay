@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { URL } from 'url';
-import { API_ENDPOINTS, DEFAULT_HEADERS, PATHS, getCodeBuddyBaseUrl } from './constants';
+import { API_ENDPOINTS, DEFAULT_HEADERS, PATHS, getCodeBuddyAuthBaseUrl } from './constants';
 import { atomicWriteJsonSync, readJsonFileSafe, withFileLockSync } from './atomicFile';
 import { buildEnterpriseHeaders, extractEnterpriseInfo, resolveDomainHost, resolveEnterprisePaymentType } from './domain';
 import { getVscodeSafe } from './host';
@@ -94,8 +94,12 @@ export interface OAuthAccountProfile {
 }
 
 const DEVICE_TOKEN_CMD = 'codebuddy.internal.deviceToken.getHeaders';
-const DEVICE_TOKEN_TIMEOUT_MS = 4500;
+// 对齐 CodeBuddy CN 5.1.0 deviceTokenBridge.js (tqe=22500, TuringShieldServiceImpl totalTimeout=22s)
+const DEVICE_TOKEN_TIMEOUT_MS = 22_500;
 const DEVICE_TOKEN_CACHE_TTL_MS = 25_000;
+const INVALID_MAC_ADDRESSES = new Set(['00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff', 'ac:de:48:00:11:22']);
+let cachedHostProductMeta: { appRoot: string; product?: string; version?: string } | null = null;
+let cachedMacDeviceId: string | null | undefined;
 
 function sanitizeAsciiHeader(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -104,26 +108,84 @@ function sanitizeAsciiHeader(value: unknown, maxLen: number): string | undefined
   return trimmed.slice(0, maxLen);
 }
 
-/** 构造与 CodeBuddy 5.1.0 deviceReportHeaders.js 同口径的设备身份头 */
+/** 读取宿主 product.json 里的 applicationName 与 genieVersion（对齐 5.1.0 AuthApiClient clientIdentityHeaders） */
+function readHostProductMeta(): { product?: string; version?: string } {
+  const vs = getVscodeSafe();
+  const appRoot = typeof vs?.env?.appRoot === 'string' ? vs.env.appRoot.trim() : '';
+  if (!appRoot) return {};
+  if (cachedHostProductMeta && cachedHostProductMeta.appRoot === appRoot) return cachedHostProductMeta;
+  const meta: { appRoot: string; product?: string; version?: string } = { appRoot };
+  try {
+    const prodPath = path.join(appRoot, 'product.json');
+    if (fs.existsSync(prodPath)) {
+      const parsed = JSON.parse(fs.readFileSync(prodPath, 'utf8'));
+      meta.product = sanitizeAsciiHeader(parsed?.applicationName, 128);
+      meta.version = sanitizeAsciiHeader(parsed?.genieVersion || parsed?.version, 64);
+    }
+  } catch { /* ignore unreadable product.json */ }
+  cachedHostProductMeta = meta;
+  return meta;
+}
+
+/** 对齐 CodeBuddy CN 5.1.0 out-build/vs/base/node/id.js LN()：sha256(首个有效网卡 MAC) */
+function computeMacDeviceId(): string | null {
+  if (cachedMacDeviceId !== undefined) return cachedMacDeviceId;
+  try {
+    const ifaces = os.networkInterfaces();
+    for (const name of Object.keys(ifaces)) {
+      const list = ifaces[name];
+      if (!list) continue;
+      for (const info of list) {
+        const rawMac = String(info?.mac || '').trim();
+        if (!rawMac) continue;
+        const norm = rawMac.replace(/-/g, ':').toLowerCase();
+        if (!INVALID_MAC_ADDRESSES.has(norm)) {
+          cachedMacDeviceId = crypto.createHash('sha256').update(rawMac, 'utf8').digest('hex');
+          return cachedMacDeviceId;
+        }
+      }
+    }
+  } catch { /* ignore networkInterfaces errors */ }
+  cachedMacDeviceId = null;
+  return null;
+}
+
+function encodeDeviceName(rawHost: string): string | undefined {
+  const clean = rawHost.replace(/\.local$/i, '').trim();
+  if (!clean) return undefined;
+  let out = '';
+  let bytes = 0;
+  for (const ch of Array.from(clean).slice(0, 64)) {
+    const len = Buffer.byteLength(ch, 'utf8');
+    if (bytes + len > 128) break;
+    out += ch;
+    bytes += len;
+  }
+  return out ? encodeURIComponent(out) : undefined;
+}
+
+/** 构造与 CodeBuddy 5.1.0 deviceReportHeaders.js + id.js 同口径的设备身份头 */
 export function collectDeviceReportHeaders(): Record<string, string> {
   const headers: Record<string, string> = {};
-  const plat = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'darwin' : 'linux';
+  const plat = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform;
   headers['X-Client-Platform'] = plat;
   const vs = getVscodeSafe();
-  const appName = sanitizeAsciiHeader(vs?.env?.appName, 128);
-  const appVer = sanitizeAsciiHeader(vs?.version, 64);
+  const prodMeta = readHostProductMeta();
+  const appName = prodMeta.product || sanitizeAsciiHeader(vs?.env?.appName, 128);
+  const appVer = prodMeta.version || sanitizeAsciiHeader(vs?.version, 64);
   if (appVer) headers['X-Client-Version'] = appVer;
   if (appName) headers['X-Client-Product'] = appName;
 
   const rawMachine = sanitizeAsciiHeader(vs?.env?.machineId, 128);
-  const deviceId = (rawMachine && rawMachine !== 'someValue.machineId')
-    ? rawMachine
-    : crypto.createHash('sha256').update(`${os.hostname()}|${process.platform}|${os.arch()}`).digest('hex');
+  const deviceId = computeMacDeviceId()
+    || ((rawMachine && rawMachine !== 'someValue.machineId')
+      ? rawMachine
+      : crypto.createHash('sha256').update(`${os.hostname()}|${process.platform}|${os.arch()}`).digest('hex'));
   headers['X-Device-Id'] = deviceId;
   headers['X-Channel-Device-Id'] = deviceId;
 
-  const host = String(os.hostname() || '').replace(/\.local$/i, '').trim().slice(0, 64);
-  if (host) headers['X-Device-Name'] = encodeURIComponent(host);
+  const encodedHost = encodeDeviceName(String(os.hostname() || ''));
+  if (encodedHost) headers['X-Device-Name'] = encodedHost;
   return headers;
 }
 
@@ -142,47 +204,73 @@ export function sanitizeDeviceTokenHeaders(raw: unknown): Record<string, string>
 /** 复用 CodeBuddy 5.1.0 内置图灵盾命令获取 X-Device-Token 头（旧版/离线环境静默降级 {}） */
 export async function fetchHostDeviceTokenHeaders(
   req: DeviceTokenRequest,
-  timeoutMs: number = DEVICE_TOKEN_TIMEOUT_MS
+  timeoutMs: number = DEVICE_TOKEN_TIMEOUT_MS,
+  abortSignal?: AbortSignal
 ): Promise<Record<string, string>> {
+  if (abortSignal?.aborted) return {};
   const execCmd = getVscodeSafe()?.commands?.executeCommand;
   if (typeof execCmd !== 'function') return {};
   let timer: NodeJS.Timeout | null = null;
+  let onAbort: (() => void) | null = null;
   try {
     const payload = req.kind === 'auth-token'
       ? { kind: 'auth-token', ...(req.state ? { state: req.state } : {}) }
       : { kind: 'refresh', ...(req.enterpriseId ? { enterpriseId: req.enterpriseId } : {}) };
     const result = await Promise.race([
       Promise.resolve(execCmd(DEVICE_TOKEN_CMD, payload)),
-      new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), timeoutMs); })
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+        if (abortSignal) {
+          onAbort = () => resolve(undefined);
+          abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+      })
     ]);
     return sanitizeDeviceTokenHeaders(result);
   } catch {
     return {};
   } finally {
     if (timer) clearTimeout(timer);
+    if (abortSignal && onAbort) abortSignal.removeEventListener('abort', onAbort);
   }
 }
 
-/** CodeBuddy 官方 OAuth 认证服务（CN / Intl 动态路由 + 5.1.0 图灵盾设备令牌桥接 + 一次性 RT 跨窗互斥锁与拒签黑名单） */
+export type TokenRefreshedCallback = (account: CodeBuddyAccount) => Promise<void> | void;
+
+/** CodeBuddy 官方 OAuth 认证服务（CN 走 copilot.tencent.com / Intl 动态路由 + 5.1.0 图灵盾设备令牌桥接 + 一次性 RT 跨窗互斥锁与拒签黑名单） */
 export class OAuthService {
   private baseUrl: string;
+  private isDefaultAuthBase: boolean;
   private rejectedFingerprints = new Set<string>();
   private inProcessLocks = new Map<string, Promise<unknown>>();
   private rejectedStorePath: string;
   private deviceTokenProvider: DeviceTokenHeaderProvider;
+  private onTokenRefreshed?: TokenRefreshedCallback;
 
   constructor(
-    baseUrl: string = API_ENDPOINTS.CODEBUDDY_CN_BASE,
-    options?: { rejectedStorePath?: string; deviceTokenProvider?: DeviceTokenHeaderProvider }
+    baseUrl: string = API_ENDPOINTS.COPILOT_TENCENT_BASE,
+    options?: {
+      rejectedStorePath?: string;
+      deviceTokenProvider?: DeviceTokenHeaderProvider;
+      onTokenRefreshed?: TokenRefreshedCallback;
+    }
   ) {
-    this.baseUrl = this.normalizeBase(baseUrl);
+    const norm = this.normalizeBase(baseUrl);
+    this.isDefaultAuthBase = norm === API_ENDPOINTS.COPILOT_TENCENT_BASE || norm === API_ENDPOINTS.CODEBUDDY_CN_BASE;
+    this.baseUrl = this.isDefaultAuthBase ? API_ENDPOINTS.COPILOT_TENCENT_BASE : norm;
     this.rejectedStorePath = options?.rejectedStorePath || path.join(PATHS.RELAY_DIR, 'rejected-rt.json');
     this.deviceTokenProvider = options?.deviceTokenProvider || fetchHostDeviceTokenHeaders;
+    this.onTokenRefreshed = options?.onTokenRefreshed;
   }
 
-  private async resolveDeviceTokenHeaders(req: DeviceTokenRequest): Promise<Record<string, string>> {
+  public setOnTokenRefreshed(cb?: TokenRefreshedCallback): void {
+    this.onTokenRefreshed = cb;
+  }
+
+  private async resolveDeviceTokenHeaders(req: DeviceTokenRequest, abortSignal?: AbortSignal): Promise<Record<string, string>> {
     try {
-      return sanitizeDeviceTokenHeaders(await this.deviceTokenProvider(req));
+      const fn = this.deviceTokenProvider as (r: DeviceTokenRequest, timeoutMs?: number, signal?: AbortSignal) => Promise<Record<string, string>>;
+      return sanitizeDeviceTokenHeaders(await fn(req, DEVICE_TOKEN_TIMEOUT_MS, abortSignal));
     } catch {
       return {};
     }
@@ -224,13 +312,17 @@ export class OAuthService {
   }
 
   private normalizeBase(domainOrBaseUrl: string): string {
-    return (/^https?:\/\//i.test(domainOrBaseUrl) ? domainOrBaseUrl : getCodeBuddyBaseUrl(domainOrBaseUrl)).replace(/\/+$/, '');
+    return (/^https?:\/\//i.test(domainOrBaseUrl) ? domainOrBaseUrl : getCodeBuddyAuthBaseUrl(domainOrBaseUrl)).replace(/\/+$/, '');
   }
 
   private resolveBaseUrl(domainOrBaseUrl?: string): string {
+    if (!this.isDefaultAuthBase) return this.baseUrl;
     if (!domainOrBaseUrl) return this.baseUrl;
-    if (/^https?:\/\//i.test(domainOrBaseUrl)) return domainOrBaseUrl.replace(/\/+$/, '');
-    return this.baseUrl !== API_ENDPOINTS.CODEBUDDY_CN_BASE ? this.baseUrl : this.normalizeBase(domainOrBaseUrl);
+    if (/^https?:\/\//i.test(domainOrBaseUrl)) {
+      const clean = domainOrBaseUrl.replace(/\/+$/, '');
+      return clean.toLowerCase() === API_ENDPOINTS.CODEBUDDY_CN_BASE ? API_ENDPOINTS.COPILOT_TENCENT_BASE : clean;
+    }
+    return this.normalizeBase(domainOrBaseUrl);
   }
 
   public async createAuthState(platform: string = 'ide', domain?: string): Promise<OAuthStateResult> {
@@ -262,12 +354,17 @@ export class OAuthService {
     while (Date.now() - startTime < timeout) {
       if (options?.abortSignal?.aborted) throw new Error(t('err.oauthPollAborted'));
       try {
-        if (!cachedDeviceToken || Date.now() - cachedDeviceToken.at >= DEVICE_TOKEN_CACHE_TTL_MS) {
-          cachedDeviceToken = { at: Date.now(), headers: await this.resolveDeviceTokenHeaders({ kind: 'auth-token', state }) };
+        // 仅缓存真正拿到的有效 X-Device-Token；冷启动预热期拿不到（空对象）绝不缓存 25s，下轮继续重试拉取
+        let dtHeaders: Record<string, string>;
+        if (cachedDeviceToken && Date.now() - cachedDeviceToken.at < DEVICE_TOKEN_CACHE_TTL_MS) {
+          dtHeaders = cachedDeviceToken.headers;
+        } else {
+          dtHeaders = await this.resolveDeviceTokenHeaders({ kind: 'auth-token', state }, options?.abortSignal);
+          if (dtHeaders['X-Device-Token']) cachedDeviceToken = { at: Date.now(), headers: dtHeaders };
         }
         const res = await httpRequest<{ code: number; msg: string; data?: Record<string, any> }>(tokenUrl, {
           method: 'GET',
-          headers: { ...DEFAULT_HEADERS.NO_AUTH_HEADERS, ...deviceReport, ...cachedDeviceToken.headers },
+          headers: { ...DEFAULT_HEADERS.NO_AUTH_HEADERS, ...deviceReport, ...dtHeaders },
           timeout: 8000, retries: 0
         });
         if (res.status === 200 && res.data?.code === 0 && res.data.data) {
@@ -344,6 +441,29 @@ export class OAuthService {
     };
   }
 
+  /** 拉取当前账号在官方网关可见的 accounts 列表（对齐原生 createSession 与 Cockpit Tools login_snapshot，失败降级空数组） */
+  public async fetchAccountsList(
+    accessToken: string, domain?: string, enterpriseId?: string
+  ): Promise<Array<Record<string, any>>> {
+    if (!accessToken || !accessToken.trim()) return [];
+    const base = this.resolveBaseUrl(domain);
+    const dom = resolveDomainHost(domain, base);
+    try {
+      const res = await httpRequest<{ code?: number; data?: { accounts?: Array<Record<string, any>> } }>(
+        `${base}${API_ENDPOINTS.OAUTH_ACCOUNTS}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${accessToken}`, 'X-Domain': dom, ...buildEnterpriseHeaders(enterpriseId) },
+          timeout: 5000, retries: 0
+        }
+      );
+      const list = res.status === 200 && (res.data?.code === 0 || res.data?.code === undefined) ? res.data?.data?.accounts : null;
+      return Array.isArray(list) ? list.filter((item) => item && item.pluginEnabled !== false) : [];
+    } catch {
+      return [];
+    }
+  }
+
   public async verifyAccessToken(
     accessToken: string, domain?: string, enterpriseId?: string
   ): Promise<'valid' | 'unauthorized' | 'transient_error'> {
@@ -385,7 +505,7 @@ export class OAuthService {
       {
         method: 'POST',
         headers: {
-          'X-Refresh-Token': refreshToken, 'X-Auth-Refresh-Source': 'plugin', 'X-Domain': dom,
+          'X-Refresh-Token': refreshToken, 'X-Auth-Refresh-Source': 'ide-main', 'X-Domain': dom,
           ...buildEnterpriseHeaders(enterpriseId), ...collectDeviceReportHeaders(), ...deviceTokenHeaders,
           'Content-Type': 'application/json'
         },
@@ -456,19 +576,31 @@ export class OAuthService {
           throw e;
         }
         const refreshed = await this.refreshAccessToken(effectiveRt, options?.domain ?? account.domain, entId);
+        const nowRef = Date.now();
         account.accessToken = refreshed.accessToken;
         if (refreshed.refreshToken) account.refreshToken = refreshed.refreshToken;
-        account.expiresAt = Date.now() + (refreshed.expiresIn || 7200) * 1000;
-        if (account.authRaw && typeof account.authRaw === 'object') {
-          account.authRaw = {
-            ...account.authRaw,
-            accessToken: account.accessToken,
-            ...(account.refreshToken ? { refreshToken: account.refreshToken } : {}),
-            expiresAt: account.expiresAt
-          };
-        }
+        const nextExpAt = Number(refreshed.expiresAt || 0) > 0
+          ? (Number(refreshed.expiresAt) < 10_000_000_000 ? Number(refreshed.expiresAt) * 1000 : Number(refreshed.expiresAt))
+          : nowRef + (refreshed.expiresIn || 7200) * 1000;
+        account.expiresAt = nextExpAt;
+        const nextRefreshExpAt = Number(refreshed.refreshExpiresAt || 0) > 0
+          ? (Number(refreshed.refreshExpiresAt) < 10_000_000_000 ? Number(refreshed.refreshExpiresAt) * 1000 : Number(refreshed.refreshExpiresAt))
+          : (Number(refreshed.refreshExpiresIn || 0) > 0 ? nowRef + Number(refreshed.refreshExpiresIn) * 1000 : 0);
+        account.authRaw = {
+          ...(account.authRaw && typeof account.authRaw === 'object' ? account.authRaw : {}),
+          accessToken: account.accessToken,
+          ...(account.refreshToken ? { refreshToken: account.refreshToken } : {}),
+          expiresAt: account.expiresAt,
+          ...(refreshed.expiresIn ? { expiresIn: refreshed.expiresIn } : {}),
+          ...(nextRefreshExpAt > 0 ? { refreshExpiresAt: nextRefreshExpAt } : {}),
+          ...(refreshed.refreshExpiresIn ? { refreshExpiresIn: refreshed.refreshExpiresIn } : {}),
+          lastRefreshTime: nowRef
+        };
         if (account.status === 'expired') account.status = 'idle';
         if (store) await store.upsert(account);
+        if (this.onTokenRefreshed) {
+          try { await this.onTokenRefreshed(account); } catch { /* 同步回调异常不阻断主刷新 */ }
+        }
         return refreshed;
       });
     });
@@ -492,19 +624,33 @@ export class OAuthService {
     const tokenData = await this.pollToken(state, { timeoutMs: options?.timeoutMs, abortSignal: options?.abortSignal, domain: options?.domain });
     const resolvedDomain = tokenData.domain || resolveDomainHost(options?.domain, base);
     const profile = await this.fetchAccountProfile(state, tokenData.accessToken, resolvedDomain, { abortSignal: options?.abortSignal });
+    const accountsList = await this.fetchAccountsList(tokenData.accessToken, resolvedDomain, profile.enterpriseId);
 
     const now = Date.now();
+    const expiresAt = Number(tokenData.expiresAt || 0) > 0
+      ? (Number(tokenData.expiresAt) < 10_000_000_000 ? Number(tokenData.expiresAt) * 1000 : Number(tokenData.expiresAt))
+      : now + (tokenData.expiresIn || 7200) * 1000;
+    const refreshExpiresAt = Number(tokenData.refreshExpiresAt || 0) > 0
+      ? (Number(tokenData.refreshExpiresAt) < 10_000_000_000 ? Number(tokenData.refreshExpiresAt) * 1000 : Number(tokenData.refreshExpiresAt))
+      : (Number(tokenData.refreshExpiresIn || 0) > 0 ? now + Number(tokenData.refreshExpiresIn) * 1000 : 0);
+    const enrichedAuthRaw = {
+      ...tokenData,
+      expiresAt,
+      ...(refreshExpiresAt > 0 ? { refreshExpiresAt } : {}),
+      lastRefreshTime: now,
+      ...(accountsList.length > 0 ? { accounts: accountsList } : {})
+    };
     const idPrefix = resolvedDomain.includes('codebuddy.ai') || resolvedDomain.includes('workbuddy.ai') ? 'codebuddy_ai' : 'codebuddy_cn';
     const account: CodeBuddyAccount = {
       id: `${idPrefix}_${profile.uid.replace(/-/g, '')}`, uid: profile.uid,
       email: profile.email || profile.phoneNumber || profile.nickname, nickname: profile.nickname,
       accessToken: tokenData.accessToken, refreshToken: tokenData.refreshToken, tokenType: tokenData.tokenType || 'Bearer',
-      expiresAt: now + (tokenData.expiresIn || 7200) * 1000, domain: resolvedDomain,
+      expiresAt, domain: resolvedDomain,
       paymentType: resolveEnterprisePaymentType(profile.accountType, profile.enterpriseId),
       ...(profile.enterpriseId ? { enterpriseId: profile.enterpriseId } : {}),
       ...(profile.enterpriseName ? { enterpriseName: profile.enterpriseName } : {}),
       ...(profile.accountType ? { accountType: profile.accountType } : {}),
-      authRaw: tokenData, profileRaw: profile, status: 'idle', createdAt: now, lastUsed: now
+      authRaw: enrichedAuthRaw, profileRaw: profile, status: 'idle', createdAt: now, lastUsed: now
     };
     await store.upsert(account);
     return account;

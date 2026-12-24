@@ -873,7 +873,7 @@ async function main() {
     }
 
     // ── 8. v1.4.18 Issue #11/#7/#6/#8 专项回归 ──
-    console.log('\n[测试 8/8] v1.4.18 回归：图灵盾设备头 / 重授权推宿主 / Watcher PID 活性 / WSL 远程大小写 / 非 CodeBuddy 宿主拦截');
+    console.log('\n[测试 8/9] v1.4.18 回归：图灵盾设备头 / 重授权推宿主 / Watcher PID 活性 / WSL 远程大小写 / 非 CodeBuddy 宿主拦截');
     const { isSupportedCodeBuddyHost } = require(path.join(ROOT, 'out', 'host.js'));
     const { buildRestartHelperSource, resolveHostGuiExecutable } = require(path.join(ROOT, 'out', 'restartHelper.js'));
 
@@ -985,7 +985,7 @@ async function main() {
       JSON.stringify({ ok: wslRes.ok, applied: wslRes.ok ? wslRes.applied : wslRes.reason, wslCasePass })
     );
 
-    // 8d. #8 非 CodeBuddy 宿主前置识别拦截
+    // 8d. #8 非 CodeBuddy 宿主拦截
     check(
       '#8 非 CodeBuddy 宿主拦截：拒绝 Visual Studio Code / Cursor，放行 CodeBuddy CN / WorkBuddy / 离线空串',
       isSupportedCodeBuddyHost('Visual Studio Code') === false &&
@@ -994,6 +994,302 @@ async function main() {
       isSupportedCodeBuddyHost('WorkBuddy Code CN') === true &&
       isSupportedCodeBuddyHost('CodeBuddy') === true &&
       isSupportedCodeBuddyHost('') === true
+    );
+
+    // ── 9. Issue #12 5.1.0 防 401 根治专项回归 ──
+    console.log('\n[测试 9/9] Issue #12 专项回归：认证域名分离 / ide-main 头 / 图灵盾空值不缓存 / 宿主独占活跃号刷新 / 切号 JSON 对齐与切前保票');
+    const { getCodeBuddyAuthBaseUrl, getCodeBuddyBaseUrl } = require(path.join(ROOT, 'out', 'constants.js'));
+    const { CheckinService } = require(path.join(ROOT, 'out', 'checkinService.js'));
+
+    // 9a. 认证域与业务域分离 + ide-main 头 + 图灵盾冷启动空结果不缓存 + loginAndSave 拉取 accounts + onTokenRefreshed 回调
+    check(
+      '#12 认证域名分离：CN 认证走 copilot.tencent.com、业务留 www.codebuddy.cn，Intl/WorkBuddy 各自精确路由',
+      getCodeBuddyAuthBaseUrl() === 'https://copilot.tencent.com' &&
+      getCodeBuddyAuthBaseUrl('www.codebuddy.cn') === 'https://copilot.tencent.com' &&
+      getCodeBuddyAuthBaseUrl('www.workbuddy.cn') === 'https://www.workbuddy.cn' &&
+      getCodeBuddyAuthBaseUrl('www.codebuddy.ai') === 'https://www.codebuddy.ai' &&
+      getCodeBuddyAuthBaseUrl('intl') === 'https://www.codebuddy.ai' &&
+      getCodeBuddyBaseUrl('copilot.tencent.com') === 'https://www.codebuddy.cn',
+      JSON.stringify({
+        defAuth: getCodeBuddyAuthBaseUrl(),
+        cnAuth: getCodeBuddyAuthBaseUrl('www.codebuddy.cn'),
+        wbAuth: getCodeBuddyAuthBaseUrl('www.workbuddy.cn'),
+        intlAuth: getCodeBuddyAuthBaseUrl('intl'),
+        bizCn: getCodeBuddyBaseUrl('copilot.tencent.com')
+      })
+    );
+
+    let pollAttempt = 0;
+    let dtCalls = 0;
+    let lastRefreshSrcHeader = '';
+    const seenTokenDeviceTokens = [];
+    const uid12 = 'aaaa1212-1212-4212-8212-121212121212';
+    const srv12 = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url.startsWith('/v2/plugin/auth/state')) {
+        res.end(JSON.stringify({ code: 0, msg: 'ok', data: { state: 'st-12', authUrl: 'https://example.test/login' } }));
+      } else if (req.url.startsWith('/v2/plugin/auth/token/refresh')) {
+        lastRefreshSrcHeader = String(req.headers['x-auth-refresh-source'] || '');
+        res.end(JSON.stringify({
+          code: 0, msg: 'ok',
+          data: {
+            accessToken: makeJwt(uid12, Math.floor(Date.now() / 1000) + 10, Math.floor(Date.now() / 1000) + 7200, 'at-12-ref'),
+            refreshToken: makeJwt(uid12, Math.floor(Date.now() / 1000) + 10, Math.floor(Date.now() / 1000) + 86400 * 30, 'rt-12-ref'),
+            expiresIn: 7200, refreshExpiresIn: 86400 * 30
+          }
+        }));
+      } else if (req.url.startsWith('/v2/plugin/auth/token')) {
+        pollAttempt++;
+        seenTokenDeviceTokens.push(req.headers['x-device-token'] || '');
+        if (pollAttempt === 1) {
+          res.end(JSON.stringify({ code: 11217, msg: 'waiting' }));
+        } else {
+          res.end(JSON.stringify({
+            code: 0, msg: 'ok',
+            data: {
+              accessToken: makeJwt(uid12, Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000) + 3600, 'at-12-init'),
+              refreshToken: makeJwt(uid12, Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000) + 86400 * 30, 'rt-12-init'),
+              expiresIn: 3600, refreshExpiresIn: 86400 * 30, domain: 'copilot.tencent.com'
+            }
+          }));
+        }
+      } else if (req.url.startsWith('/v2/plugin/login/account')) {
+        res.end(JSON.stringify({
+          code: 0, msg: 'ok',
+          data: { uid: uid12, nickname: '测试12', phoneNumber: '13800000012', uin: '100012', idp: 'wechat', oneidAccountId: 'oid-12', type: 'personal' }
+        }));
+      } else if (req.url.startsWith('/v2/plugin/accounts')) {
+        res.end(JSON.stringify({
+          code: 0, msg: 'ok',
+          data: {
+            accounts: [
+              { id: uid12, uid: uid12, nickname: '测试12', type: 'personal', pluginEnabled: true },
+              { id: uid12, uid: uid12, nickname: '测试12-企业', enterpriseId: 'ent-12', enterpriseName: 'TestEnt', type: 'enterprise', pluginEnabled: true }
+            ]
+          }
+        }));
+      } else {
+        res.end(JSON.stringify({ code: 0, msg: 'ok', data: {} }));
+      }
+    });
+    await new Promise((resolve) => srv12.listen(0, '127.0.0.1', resolve));
+    const port12 = srv12.address().port;
+    const pool12 = new AccountStore(undefined, path.join(tmpDir, 'pool-12.json'));
+    let onRefreshedUid = '';
+    try {
+      const oauth12 = new OAuthService(`http://127.0.0.1:${port12}`, {
+        rejectedStorePath: path.join(tmpDir, 'rej-12.json'),
+        deviceTokenProvider: async () => {
+          dtCalls++;
+          // 第 1 次模拟冷启动未就绪返回空对象，绝不能被缓存；第 2 次返回真实 X-Device-Token
+          return dtCalls === 1 ? {} : { 'X-Device-Token': `dt-ready-${dtCalls}` };
+        },
+        onTokenRefreshed: async (acc) => { onRefreshedUid = acc.uid; }
+      });
+      const logged = await oauth12.loginAndSave(pool12, { timeoutMs: 5000 });
+      await oauth12.refreshAccountWithLock(logged, pool12, { skipHostSync: true });
+      check(
+        '#12 OAuth: 图灵盾空值不缓存并自动重试、刷新带 ide-main、登录落盘 accounts/refreshExpiresAt 并触发 onTokenRefreshed',
+        seenTokenDeviceTokens[0] === '' &&
+        seenTokenDeviceTokens[1] === 'dt-ready-2' &&
+        lastRefreshSrcHeader === 'ide-main' &&
+        Array.isArray(logged.authRaw?.accounts) && logged.authRaw.accounts.length === 2 &&
+        Number(logged.authRaw?.refreshExpiresAt || 0) > Date.now() &&
+        Number(logged.authRaw?.lastRefreshTime || 0) > 0 &&
+        onRefreshedUid === uid12,
+        JSON.stringify({
+          seenTokenDeviceTokens,
+          lastRefreshSrcHeader,
+          accountsLen: logged.authRaw?.accounts?.length,
+          refreshExpiresAt: logged.authRaw?.refreshExpiresAt,
+          onRefreshedUid
+        })
+      );
+    } finally {
+      srv12.close();
+      pool12.dispose();
+    }
+
+    // 9b. 宿主独占活跃账号刷新权（desktop_owns_session）+ 401 优先采纳宿主新票（adopt_newer_login）
+    const ownDir = path.join(tmpDir, 'host-owned-12');
+    fs.mkdirSync(ownDir, { recursive: true });
+    const ownStorage = path.join(ownDir, 'storage.json');
+    const ownSyncFile = path.join(ownDir, 'byok-token-sync.json');
+    const ownSharedDir = path.join(ownDir, 'shared');
+    fs.mkdirSync(ownSharedDir, { recursive: true });
+    const uidActive = 'bbbb1212-1212-4212-8212-111111111111';
+    const uidIdle = 'cccc1212-1212-4212-8212-222222222222';
+    fs.writeFileSync(ownStorage, JSON.stringify({ 'genie.userId': uidActive }), 'utf8');
+    const hostOpts = { hostRunning: true, storageJsonPath: ownStorage, syncFilePath: ownSyncFile, sharedAuthDir: ownSharedDir };
+
+    const refreshedUids = [];
+    const ownPool = new AccountStore(undefined, path.join(ownDir, 'pool.json'));
+    const baseSec = Math.floor(Date.now() / 1000) - 600;
+    const activeOldAt = makeJwt(uidActive, baseSec, baseSec + 900, 'at-act-old');
+    const activeOldRt = makeJwt(uidActive, baseSec, baseSec + 86400 * 30, 'rt-act-old');
+    const activeNewAt = makeJwt(uidActive, baseSec + 500, baseSec + 7200, 'at-act-new');
+    const activeNewRt = makeJwt(uidActive, baseSec + 500, baseSec + 86400 * 30, 'rt-act-new');
+    const idleOldAt = makeJwt(uidIdle, baseSec, baseSec + 900, 'at-idle-old');
+    const idleOldRt = makeJwt(uidIdle, baseSec, baseSec + 86400 * 30, 'rt-idle-old');
+
+    let probe401Once = true;
+    const probeSrv = http.createServer((req, res) => {
+      const auth = String(req.headers.authorization || '');
+      if (auth === `Bearer ${activeOldAt}` && probe401Once) {
+        probe401Once = false;
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 401, msg: 'unauthorized' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, msg: 'ok', data: {} }));
+    });
+    await new Promise((resolve) => probeSrv.listen(0, '127.0.0.1', resolve));
+    const probePort = probeSrv.address().port;
+    try {
+      const activeAcc = {
+        id: 'acc-active-12', uid: uidActive, email: 'act@t.cn', nickname: '活跃号',
+        accessToken: activeOldAt, refreshToken: activeOldRt, tokenType: 'Bearer',
+        expiresAt: Date.now() + 120_000, domain: `http://127.0.0.1:${probePort}`, status: 'active', createdAt: 1, lastUsed: 2
+      };
+      const idleAcc = {
+        id: 'acc-idle-12', uid: uidIdle, email: 'idle@t.cn', nickname: '备选号',
+        accessToken: idleOldAt, refreshToken: idleOldRt, tokenType: 'Bearer',
+        expiresAt: Date.now() + 120_000, domain: `http://127.0.0.1:${probePort}`, status: 'idle', createdAt: 1, lastUsed: 1
+      };
+      await ownPool.upsert(activeAcc);
+      await ownPool.upsert(idleAcc);
+      const mockOAuthOwn = {
+        isRefreshTokenRejected: () => false,
+        refreshAccountWithLock: async (acc) => {
+          refreshedUids.push(acc.uid);
+          return { accessToken: `${acc.uid}-ref-at`, refreshToken: `${acc.uid}-ref-rt`, expiresIn: 7200 };
+        },
+        refreshAccessToken: async () => {
+          refreshedUids.push('direct');
+          return { accessToken: 'direct-at', refreshToken: 'direct-rt', expiresIn: 7200 };
+        }
+      };
+      const autoOwn = new AutoSwitcher(ownPool, new SeamlessSwitcher(), mockOAuthOwn, { hostOwnershipOptions: hostOpts });
+      const ciOwn = new CheckinService(`http://127.0.0.1:${probePort}`, mockOAuthOwn);
+
+      const isActOwned = hts.isHostOwnedActiveAccount(activeAcc, hostOpts);
+      const isIdleOwned = hts.isHostOwnedActiveAccount(idleAcc, hostOpts);
+      await autoOwn.runHealthCycle(); // 必须跳过 activeAcc，仅刷新 idleAcc
+      const ciPreSkip = await ciOwn.tryRefreshAccountToken(activeAcc, ownPool, { reason: 'pre_expiry', hostOwnershipOptions: hostOpts });
+
+      // 模拟宿主此时已把新令牌落盘到 byok-token-sync.json
+      fs.writeFileSync(ownSyncFile, JSON.stringify({
+        uid: uidActive, accessToken: activeNewAt, refreshToken: activeNewRt,
+        expiresAt: (baseSec + 7200) * 1000, lastRefreshTime: Date.now(), domain: 'copilot.tencent.com'
+      }), 'utf8');
+      const adoptedByCi = await ciOwn.tryRefreshAccountToken({ ...activeAcc }, ownPool, { reason: 'unauthorized', hostOwnershipOptions: hostOpts });
+      // 重置池内旧票，测试 AutoSwitcher.probeAccount 遇 401 先采纳宿主新票再重试
+      await ownPool.upsert({ ...activeAcc, accessToken: activeOldAt, refreshToken: activeOldRt });
+      const probeRes = await autoOwn.probeAccount({ ...activeAcc, accessToken: activeOldAt, refreshToken: activeOldRt });
+
+      check(
+        '#12 宿主独占活跃账号：预刷新跳过活跃号仅刷备选号，401 优先采纳宿主新票（0 次网络换票）',
+        isActOwned === true &&
+        isIdleOwned === false &&
+        refreshedUids.length === 1 && refreshedUids[0] === uidIdle &&
+        ciPreSkip === null &&
+        adoptedByCi?.accessToken === activeNewAt &&
+        probeRes.valid === true && probeRes.reason === 'adopted_host_token',
+        JSON.stringify({ isActOwned, isIdleOwned, refreshedUids, ciPreSkip, adoptedOk: adoptedByCi?.accessToken === activeNewAt, probeRes })
+      );
+    } finally {
+      probeSrv.close();
+      ownPool.dispose();
+    }
+
+    // 9c. writeSwitchCommand 对齐 5.1.0 会话结构 + V5_R12 __byokApplySwitch 切前保存旧号最新令牌（preserve_before_switch）
+    const sw12 = new SeamlessSwitcher();
+    const cnCmdPath = path.join(tmpDir, 'switch-cn-12.json');
+    const intlCmdPath = path.join(tmpDir, 'switch-intl-12.json');
+    const now12 = Date.now();
+    await sw12.writeSwitchCommand({
+      id: 'acc-cn-12', uid: uid12, email: '13800000012', nickname: '测试12',
+      accessToken: 'at-cn-12', refreshToken: 'rt-cn-12', tokenType: 'Bearer',
+      expiresAt: now12 + 3600_000, domain: 'copilot.tencent.com', status: 'idle', createdAt: 1, lastUsed: 1,
+      profileRaw: { uid: uid12, uin: '100012', idp: 'wechat', oneidAccountId: 'oid-12', pluginEnabled: true },
+      authRaw: {
+        expiresAt: now12 + 3600_000, refreshExpiresIn: 2592000, refreshExpiresAt: now12 + 2592000_000,
+        lastRefreshTime: now12 - 120_000, scope: 'openid offline_access',
+        accounts: [
+          { id: uid12, uid: uid12, nickname: '测试12', type: 'personal', pluginEnabled: true },
+          { id: uid12, uid: uid12, nickname: '测试12-企业', enterpriseId: 'ent-12', type: 'enterprise', pluginEnabled: true }
+        ]
+      }
+    }, cnCmdPath);
+    await sw12.writeSwitchCommand({
+      id: 'acc-intl-12', uid: 'dddd1212-1212-4212-8212-333333333333', email: 'intl@t.ai', nickname: 'Intl',
+      accessToken: 'at-intl', refreshToken: 'rt-intl', tokenType: 'Bearer',
+      expiresAt: now12 + 1800_000, domain: 'www.codebuddy.ai', status: 'idle', createdAt: 1, lastUsed: 1,
+      // 故意塞入不同 UID 的脏 profileRaw，必须被隔离不泄漏
+      profileRaw: { uid: 'other-uid', uin: 'dirty-uin', enterpriseId: 'dirty-ent' }
+    }, intlCmdPath);
+    const cnCmd = JSON.parse(fs.readFileSync(cnCmdPath, 'utf8'));
+    const intlCmd = JSON.parse(fs.readFileSync(intlCmdPath, 'utf8'));
+
+    // 验证 V5_R12 __byokApplySwitch 在切出账号 A 时主动把 A 的内存最新令牌回推到 byok-token-sync.json
+    const r12SyncDir = path.join(tmpDir, 'r12-preserve-appdata');
+    fs.mkdirSync(path.join(r12SyncDir, 'CodeBuddy CN'), { recursive: true });
+    let r12Preserved = null;
+    const r12Sandbox = {
+      globalThis: {}, Date, Math, Buffer, console, Promise, Map, Array, Set, Number, String, Boolean, JSON, Object, RegExp,
+      process: { platform: 'win32', env: { APPDATA: r12SyncDir, LOCALAPPDATA: r12SyncDir } }
+    };
+    r12Sandbox.globalThis = r12Sandbox;
+    r12Sandbox.__byokFs = fs;
+    r12Sandbox.__byokPath = path;
+    vm.runInNewContext(`
+      class HostR12 {
+        constructor() {
+          this.logService = { info(){} };
+          this.storageService = { store(){}, remove(){} };
+          this._onDidChangeSession = { fire(){} };
+          this.currentSession = {
+            account: { uid: 'uid-prev-12', enterpriseId: '' },
+            auth: { accessToken: 'at-prev-live', refreshToken: 'rt-prev-live', expiresAt: ${now12 + 7200_000}, refreshExpiresAt: ${now12 + 86400_000}, refreshExpiresIn: 86400, lastRefreshTime: ${now12 - 5000}, domain: 'copilot.tencent.com' }
+          };
+        }
+        async storeSession() {}
+        scheduleRefresh() {}
+        ${PATCH_V5.WATCHER_METHODS}
+      }
+      globalThis.__HostR12 = HostR12;
+    `, r12Sandbox);
+    const hostR12 = new r12Sandbox.__HostR12();
+    hostR12.__byokApplySwitch({
+      account: { uid: 'uid-next-12', enterpriseId: '' },
+      auth: { accessToken: 'at-next', refreshToken: 'rt-next', domain: 'copilot.tencent.com' }
+    }, 123456);
+    const r12SyncFile = path.join(r12SyncDir, 'CodeBuddy CN', 'byok-token-sync.json');
+    if (fs.existsSync(r12SyncFile)) r12Preserved = JSON.parse(fs.readFileSync(r12SyncFile, 'utf8'));
+
+    check(
+      '#12 切号 JSON 对齐 5.1.0（genie-ide-cn/-intl、真实 expiresIn/refreshExpiresAt/lastRefreshTime、profileRaw 安全合并、完整 accounts）且 V5_R12 切前回收旧号令牌',
+      cnCmd.session.id === 'Tencent-Cloud.genie-ide-cn' &&
+      intlCmd.session.id === 'Tencent-Cloud.genie-ide-intl' &&
+      cnCmd.session.auth.expiresIn > 3500 && cnCmd.session.auth.expiresIn <= 3600 &&
+      cnCmd.session.auth.refreshExpiresAt === now12 + 2592000_000 &&
+      cnCmd.session.auth.lastRefreshTime === now12 - 120_000 &&
+      cnCmd.session.auth.scope === 'openid offline_access' &&
+      cnCmd.session.account.uin === '100012' && cnCmd.session.account.idp === 'wechat' &&
+      cnCmd.session.accounts.length === 2 && cnCmd.session.accounts[0].lastLogin === true && cnCmd.session.accounts[1].lastLogin === false &&
+      !intlCmd.session.account.uin && !intlCmd.session.account.enterpriseId &&
+      r12Preserved?.uid === 'uid-prev-12' && r12Preserved?.refreshToken === 'rt-prev-live' && r12Preserved?.refreshExpiresAt === now12 + 86400_000,
+      JSON.stringify({
+        cnId: cnCmd.session.id,
+        intlId: intlCmd.session.id,
+        expiresIn: cnCmd.session.auth.expiresIn,
+        refreshExpiresAt: cnCmd.session.auth.refreshExpiresAt,
+        lastRefreshTime: cnCmd.session.auth.lastRefreshTime,
+        accounts: cnCmd.session.accounts,
+        intlAccount: intlCmd.session.account,
+        r12Preserved
+      })
     );
   } finally {
     if (prevMasterEnv === undefined) delete process.env.BUDDYRELAY_MASTER_KEY_FILE;

@@ -4,7 +4,7 @@ import * as child_process from 'child_process';
 import { PATHS, PATCH_V5 } from './constants';
 import { atomicWriteJsonSync, readJsonFileSafe } from './atomicFile';
 import { CodeBuddyAccount, AccountStore, resolveAccountDisplayName } from './accountStore';
-import { extractEnterpriseInfo } from './domain';
+import { extractEnterpriseInfo, isCnAccount } from './domain';
 import { OAuthService, isAuthRefreshPermanentRejection } from './oauthService';
 import { syncHostTokensToStore } from './hostTokenSync';
 import { SessionHealer, normalizeLinkTarget } from './sessionHealer';
@@ -76,6 +76,7 @@ export class SeamlessSwitcher {
 
   public setOAuthService(oauthService?: OAuthService): void { this.oauthService = oauthService; }
   public hasOAuthService(): boolean { return Boolean(this.oauthService); }
+  public isSwitching(): boolean { return this._isSwitching; }
 
   public locateMainJs(): string | null { return this.patchEngine.locateMainJs(); }
   public checkPatch(targetPath?: string): PatchCheckResult { return this.patchEngine.checkPatch(targetPath); }
@@ -196,26 +197,75 @@ export class SeamlessSwitcher {
     const uid = account.uid;
     const label = account.nickname || account.email || uid;
     const tok = account.accessToken;
-    const raw = account.authRaw as any;
-    const refresh = account.refreshToken || raw?.refreshToken || '';
-    const domain = account.domain || raw?.domain || 'www.codebuddy.cn';
-    const expiresAt = account.expiresAt || (nowMs + 7200 * 1000);
+    const raw = account.authRaw && typeof account.authRaw === 'object' ? (account.authRaw as any) : undefined;
+    const rawAuth = raw?.auth && typeof raw.auth === 'object' ? raw.auth : raw;
+    const refresh = account.refreshToken || rawAuth?.refreshToken || raw?.refreshToken || '';
+    const domain = account.domain || rawAuth?.domain || raw?.domain || 'copilot.tencent.com';
+    const isCn = isCnAccount(domain);
+    const normalizeMs = (v: unknown): number => {
+      const n = Number(v || 0);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return Math.round(n < 10_000_000_000 ? n * 1000 : n);
+    };
+    const expiresAt = normalizeMs(account.expiresAt) || normalizeMs(rawAuth?.expiresAt) || (nowMs + 7200 * 1000);
+    const expiresIn = Math.max(0, Math.floor((expiresAt - nowMs) / 1000));
+    const rawRefreshExpIn = Number(rawAuth?.refreshExpiresIn || raw?.refreshExpiresIn || 0);
+    const refreshExpiresIn = Number.isFinite(rawRefreshExpIn) && rawRefreshExpIn > 0 ? Math.floor(rawRefreshExpIn) : 0;
+    const rawRefreshExpAt = normalizeMs(rawAuth?.refreshExpiresAt || raw?.refreshExpiresAt);
+    const refreshExpiresAt = rawRefreshExpAt || (refreshExpiresIn > 0 ? nowMs + refreshExpiresIn * 1000 : 0);
+    const rawLastRefresh = normalizeMs(rawAuth?.lastRefreshTime || raw?.lastRefreshTime);
+    const lastRefreshTime = rawLastRefresh > 0 && rawLastRefresh <= nowMs + 60_000 ? rawLastRefresh : nowMs;
     const ent = extractEnterpriseInfo(account);
-    const accountObj = {
-      id: uid, uid, label, nickname: label, pluginEnabled: true, lastLogin: true,
+    const profileRaw = account.profileRaw && typeof account.profileRaw === 'object' ? (account.profileRaw as Record<string, any>) : undefined;
+    const profileUid = String(profileRaw?.uid || profileRaw?.id || '').trim();
+    const profileEnt = String(profileRaw?.enterpriseId || profileRaw?.enterprise_id || '').trim();
+    const safeProfile = profileRaw && (!profileUid || profileUid === uid) && (!profileEnt || profileEnt === (ent.enterpriseId || ''))
+      ? profileRaw
+      : undefined;
+    const accountObj: Record<string, any> = {
+      ...(safeProfile || {}),
+      id: uid, uid, label, nickname: label,
+      pluginEnabled: safeProfile?.pluginEnabled === false ? false : true,
+      lastLogin: true,
       ...(ent.enterpriseId ? { enterpriseId: ent.enterpriseId } : {}),
       ...(ent.enterpriseName ? { enterpriseName: ent.enterpriseName } : {}),
       ...(ent.accountType ? { type: ent.accountType } : {})
     };
+    const rawAccounts = Array.isArray(raw?.accounts) ? raw.accounts : null;
+    let accounts: Array<Record<string, any>>;
+    if (rawAccounts && rawAccounts.length > 0 && rawAccounts.some((item: any) => item && String(item.uid || item.id || '') === uid)) {
+      accounts = rawAccounts
+        .filter((item: any) => item && typeof item === 'object')
+        .map((item: any) => {
+          const itemUid = String(item.uid || item.id || '');
+          const itemEnt = String(item.enterpriseId || item.enterprise_id || '').trim();
+          const isTarget = itemUid === uid && itemEnt === (ent.enterpriseId || '');
+          return isTarget ? { ...item, ...accountObj, lastLogin: true } : { ...item, lastLogin: false };
+        });
+      if (!accounts.some((a) => a.lastLogin === true)) accounts = [accountObj, ...accounts];
+    } else {
+      accounts = [accountObj];
+    }
+    const authPayload: Record<string, any> = {
+      accessToken: tok,
+      refreshToken: refresh,
+      tokenType: account.tokenType || rawAuth?.tokenType || 'Bearer',
+      domain,
+      expiresAt,
+      expiresIn,
+      ...(refreshExpiresIn > 0 ? { refreshExpiresIn } : {}),
+      ...(refreshExpiresAt > 0 ? { refreshExpiresAt } : {}),
+      lastRefreshTime,
+      ...(typeof rawAuth?.scope === 'string' && rawAuth.scope ? { scope: rawAuth.scope } : {}),
+      ...(typeof rawAuth?.sessionState === 'string' && rawAuth.sessionState ? { sessionState: rawAuth.sessionState } : {})
+    };
     atomicWriteJsonSync(targetFile, {
       session: {
-        id: 'Tencent-Cloud.genie-ide', token: tok, refreshToken: refresh, expiresAt, domain,
+        id: isCn ? 'Tencent-Cloud.genie-ide-cn' : 'Tencent-Cloud.genie-ide-intl',
+        token: tok, refreshToken: refresh, expiresAt, domain,
         accessToken: `${uid}+${tok}`, converted: true, account: accountObj,
-        auth: {
-          accessToken: tok, refreshToken: refresh, tokenType: account.tokenType || 'Bearer', domain, expiresAt,
-          expiresIn: raw?.expiresIn || 7200, refreshExpiresIn: raw?.refreshExpiresIn || 0, refreshExpiresAt: 0, lastRefreshTime: nowMs
-        },
-        accounts: [accountObj]
+        auth: authPayload,
+        accounts
       },
       ts: nowMs, from: 'buddy-relay-hub'
     }, 2);
@@ -381,6 +431,22 @@ export class SeamlessSwitcher {
         : t('sw.patchInjectFailed', patchResult.message);
       return switchFail(account, patchResult, emptyJunction, msg,
         { needsElevation: patchResult.needsElevation, elevationPlan: patchResult.elevationPlan, error: patchResult.error, detail: patchResult.detail });
+    }
+    // preserve_before_switch：切号前先把当前宿主可能已刷新的在线令牌回收入库，防切走后丢失最新一次性 RT
+    if (store) {
+      const isRej = (rt: string) =>
+        Boolean(this.oauthService) &&
+        typeof (this.oauthService as any).isRefreshTokenRejected === 'function' &&
+        (this.oauthService as any).isRefreshTokenRejected(rt);
+      await syncHostTokensToStore(store, { isRefreshTokenRejected: isRej }).catch(() => {});
+      const refreshedTarget = store.get(account.id) || store.get(account.uid);
+      if (refreshedTarget && refreshedTarget !== account) {
+        account.accessToken = refreshedTarget.accessToken;
+        account.refreshToken = refreshedTarget.refreshToken;
+        account.expiresAt = refreshedTarget.expiresAt;
+        account.authRaw = refreshedTarget.authRaw;
+        account.status = refreshedTarget.status;
+      }
     }
     const freshCheck = await this.ensureFreshTokenForSwitch(account, store);
     if (!freshCheck.ok) {

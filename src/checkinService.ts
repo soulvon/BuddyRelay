@@ -1,6 +1,7 @@
 import { API_ENDPOINTS, getCodeBuddyBaseUrl } from './constants';
 import { httpRequest } from './httpClient';
 import { CodeBuddyAccount, AccountStore } from './accountStore';
+import { HostOwnershipOptions, isHostOwnedActiveAccount, syncHostTokensToStore } from './hostTokenSync';
 import { OAuthService, isAuthRefreshPermanentRejection } from './oauthService';
 import { t } from './i18n';
 import {
@@ -47,6 +48,11 @@ export interface BatchCheckinReport {
   totalCreditsAwarded: number; results: CheckinExecutionResult[];
 }
 export interface BatchSyncReport { total: number; synced: number; skipped: number; failed: number; errors: string[]; }
+export interface TryRefreshOptions {
+  reason?: 'pre_expiry' | 'unauthorized';
+  forceRefresh?: boolean;
+  hostOwnershipOptions?: HostOwnershipOptions;
+}
 interface QuotaQueryOutcome { quota: DetailedQuotaResult | null; unauthorized: boolean; error?: string; }
 
 const DEFAULT_BATCH_SYNC_CONCURRENCY = 6;
@@ -86,11 +92,42 @@ export class CheckinService {
     return typeof (oauth as any).isRefreshTokenRejected === 'function' && (oauth as any).isRefreshTokenRejected(refreshToken);
   }
 
-  /** 使用 refreshToken 续期并写回 Store；原状态为 expired 自动恢复为 idle（走跨窗互斥锁与拒签黑名单） */
-  public async tryRefreshAccountToken(account: CodeBuddyAccount, store?: AccountStore): Promise<CodeBuddyAccount | null> {
-    if (!account.refreshToken) return null;
+  /** 使用 refreshToken 续期并写回 Store；先采纳宿主同步来的新票，活跃宿主账号预刷新默认交由宿主独占执行 */
+  public async tryRefreshAccountToken(
+    account: CodeBuddyAccount, store?: AccountStore, options?: TryRefreshOptions
+  ): Promise<CodeBuddyAccount | null> {
     const oauth = this.getOAuthService();
-    if (typeof (oauth as any).isRefreshTokenRejected === 'function' && (oauth as any).isRefreshTokenRejected(account.refreshToken)) {
+    const isRejectedFn = (rt: string) =>
+      typeof (oauth as any).isRefreshTokenRejected === 'function' && (oauth as any).isRefreshTokenRejected(rt);
+
+    if (store) {
+      await syncHostTokensToStore(store, {
+        ...(options?.hostOwnershipOptions || {}),
+        isRefreshTokenRejected: isRejectedFn
+      }).catch(() => {});
+      const synced = typeof store.get === 'function' ? (store.get(account.id) || store.get(account.uid)) : undefined;
+      if (
+        synced &&
+        synced.accessToken &&
+        synced.accessToken !== account.accessToken &&
+        synced.status !== 'expired' &&
+        (!synced.expiresAt || synced.expiresAt > Date.now() + 60_000)
+      ) {
+        return synced;
+      }
+    }
+
+    if (
+      !options?.forceRefresh &&
+      options?.reason === 'pre_expiry' &&
+      account.status !== 'expired' &&
+      isHostOwnedActiveAccount(account, options?.hostOwnershipOptions)
+    ) {
+      return null;
+    }
+
+    if (!account.refreshToken) return null;
+    if (isRejectedFn(account.refreshToken)) {
       if (store && typeof store.updateStatus === 'function' && account.status !== 'expired') {
         await store.updateStatus(account.id, 'expired').catch(() => {});
       }
@@ -100,7 +137,7 @@ export class CheckinService {
       const domainArg = this.baseUrl !== API_ENDPOINTS.CODEBUDDY_CN_BASE ? this.baseUrl : account.domain;
       const entId = extractEnterpriseInfo(account).enterpriseId || undefined;
       const refreshed = typeof (oauth as any).refreshAccountWithLock === 'function'
-        ? await (oauth as any).refreshAccountWithLock(account, store, { domain: domainArg, enterpriseId: entId })
+        ? await (oauth as any).refreshAccountWithLock(account, store, { domain: domainArg, enterpriseId: entId, skipHostSync: Boolean(store) })
         : await oauth.refreshAccessToken(account.refreshToken, domainArg, entId);
       if (!refreshed?.accessToken) return null;
       const tokenPatch: Partial<Omit<CodeBuddyAccount, 'id'>> = {
@@ -326,7 +363,7 @@ export class CheckinService {
     if (!isCnAccount(account.domain)) return baseExecResult(account, { error: t('intl.cnOnlyTitle'), message: t('intl.cnOnlyDetail') });
     let workingAcc = account;
     if (workingAcc.expiresAt && workingAcc.expiresAt <= Date.now() + 60_000 && workingAcc.refreshToken) {
-      workingAcc = (await this.tryRefreshAccountToken(workingAcc, store)) || workingAcc;
+      workingAcc = (await this.tryRefreshAccountToken(workingAcc, store, { reason: 'pre_expiry' })) || workingAcc;
     }
 
     const persistQuotaAfter = async (streakDays: number, lastDate: string) => {
@@ -356,7 +393,7 @@ export class CheckinService {
     let workingAcc = account;
     let refreshedInCycle = false;
     if (workingAcc.expiresAt && workingAcc.expiresAt <= Date.now() + 60_000 && workingAcc.refreshToken) {
-      const refreshed = await this.tryRefreshAccountToken(workingAcc, store);
+      const refreshed = await this.tryRefreshAccountToken(workingAcc, store, { reason: 'pre_expiry' });
       if (refreshed) { workingAcc = refreshed; refreshedInCycle = true; }
     }
 
@@ -383,7 +420,7 @@ export class CheckinService {
     }
 
     if (quotaOut.unauthorized && !refreshedInCycle && workingAcc.refreshToken) {
-      const refreshed = await this.tryRefreshAccountToken(workingAcc, store);
+      const refreshed = await this.tryRefreshAccountToken(workingAcc, store, { reason: 'unauthorized' });
       if (refreshed) {
         workingAcc = refreshed;
         refreshedInCycle = true;
@@ -411,7 +448,7 @@ export class CheckinService {
         }
       } catch (err: any) {
         if (err?.unauthorized && !refreshedInCycle && workingAcc.refreshToken) {
-          const refreshed = await this.tryRefreshAccountToken(workingAcc, store);
+          const refreshed = await this.tryRefreshAccountToken(workingAcc, store, { reason: 'unauthorized' });
           if (refreshed) {
             workingAcc = refreshed;
             refreshedInCycle = true;

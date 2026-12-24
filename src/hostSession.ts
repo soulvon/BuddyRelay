@@ -13,11 +13,28 @@ import { PATHS } from './constants';
  * - 未安装 / 未登录 / 未落盘：返回空串
  * - 文件存在但解析失败：直接抛错（数据损坏必须暴露，不做静默兜底）
  */
-export function readHostLoginUid(): string {
-  if (!fs.existsSync(PATHS.CODEBUDDY_STORAGE_JSON)) {
+export function readHostLoginUid(storagePath: string = PATHS.CODEBUDDY_STORAGE_JSON): string {
+  if (!fs.existsSync(storagePath)) {
     return '';
   }
-  const raw = fs.readFileSync(PATHS.CODEBUDDY_STORAGE_JSON, 'utf8');
+  const raw = fs.readFileSync(storagePath, 'utf8');
   const data = JSON.parse(raw);
   return String(data['genie.userId'] || '');
+}
+
+/**
+ * 读取本机 CodeBuddy 宿主当前登录的账号身份（UID + 企业租户 ID）。
+ * 读取或解析失败时静默返回空身份，仅供后台所有权判定使用。
+ */
+export function readHostLoginIdentity(storagePath: string = PATHS.CODEBUDDY_STORAGE_JSON): { uid: string; enterpriseId: string } {
+  try {
+    if (!storagePath || !fs.existsSync(storagePath)) return { uid: '', enterpriseId: '' };
+    const data = JSON.parse(fs.readFileSync(storagePath, 'utf8'));
+    return {
+      uid: String(data?.['genie.userId'] || '').trim(),
+      enterpriseId: String(data?.['genie.enterpriseId'] || '').trim()
+    };
+  } catch {
+    return { uid: '', enterpriseId: '' };
+  }
 }

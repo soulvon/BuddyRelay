@@ -17,6 +17,7 @@ import { ModelQuotaService } from './modelQuotaService';
 import { SchedulerCoordinator } from './schedulerCoordinator';
 import { TokenLedger } from './tokenLedger';
 import { formatAccountLabel } from './importExportService';
+import { isHostOwnedActiveAccount } from './hostTokenSync';
 import { getHostAppName, isSupportedCodeBuddyHost } from './host';
 import { t, initI18n, watchLocaleConfig, onLangChange } from './i18n';
 
@@ -37,6 +38,11 @@ export async function activate(context: vscode.ExtensionContext) {
     mainJsPath: vscode.workspace.getConfiguration('buddyRelay').get<string>('mainJsPath', '').trim() || undefined,
     appRoot: vscode.env.appRoot,
     oauthService
+  });
+  oauthService.setOnTokenRefreshed(async (acc) => {
+    if (!switcher.isSwitching() && isHostOwnedActiveAccount(acc)) {
+      await switcher.writeSwitchCommand(acc).catch(() => {});
+    }
   });
   const checkinService = new CheckinService(undefined, oauthService);
   const modelQuotaService = new ModelQuotaService({ checkinService, appRoot: vscode.env.appRoot });

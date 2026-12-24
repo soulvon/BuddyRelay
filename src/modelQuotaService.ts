@@ -437,14 +437,14 @@ export class ModelQuotaService extends EventEmitter {
     let refreshedInCycle = false;
 
     if (working.expiresAt && working.expiresAt <= Date.now() + 60_000 && working.refreshToken && this.checkinService) {
-      const refreshed = await this.checkinService.tryRefreshAccountToken(working, store);
+      const refreshed = await this.checkinService.tryRefreshAccountToken(working, store, { reason: 'pre_expiry' });
       if (refreshed) { working = refreshed; refreshedInCycle = true; }
     }
 
     const catalog = this.getCatalog(false);
     let outcome = await this.fetchBatches(working, catalog.modelIds);
     if (outcome.unauthorized && !refreshedInCycle && working.refreshToken && this.checkinService) {
-      const refreshed = await this.checkinService.tryRefreshAccountToken(working, store);
+      const refreshed = await this.checkinService.tryRefreshAccountToken(working, store, { reason: 'unauthorized' });
       if (refreshed) { working = refreshed; outcome = await this.fetchBatches(working, catalog.modelIds); }
     }
 

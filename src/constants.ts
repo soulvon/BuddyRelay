@@ -40,7 +40,7 @@ export const API_ENDPOINTS = {
 } as const;
 
 /**
- * 根据域名或版本标识返回对应的 CodeBuddy API 基础地址
+ * 根据域名或版本标识返回对应的 CodeBuddy 业务接口基础地址（计费 / 签到 / 额度）
  */
 export function getCodeBuddyBaseUrl(domainOrEdition?: string): string {
   const v = (domainOrEdition || '').trim().toLowerCase();
@@ -52,6 +52,25 @@ export function getCodeBuddyBaseUrl(domainOrEdition?: string): string {
     return API_ENDPOINTS.CODEBUDDY_AI_BASE;
   }
   return API_ENDPOINTS.CODEBUDDY_CN_BASE;
+}
+
+/**
+ * 根据域名或版本标识返回对应的 CodeBuddy 认证接口基础地址（OAuth 登录 / 刷新 / 账号列表）
+ * 对齐 CodeBuddy CN 5.1.0 extensions/genie/product.json（endpoint = https://copilot.tencent.com）
+ */
+export function getCodeBuddyAuthBaseUrl(domainOrEdition?: string): string {
+  const v = (domainOrEdition || '').trim().toLowerCase();
+  if (
+    v === 'intl' ||
+    v.includes('codebuddy.ai') ||
+    v.includes('workbuddy.ai')
+  ) {
+    return API_ENDPOINTS.CODEBUDDY_AI_BASE;
+  }
+  if (v.includes('workbuddy.cn')) {
+    return 'https://www.workbuddy.cn';
+  }
+  return API_ENDPOINTS.COPILOT_TENCENT_BASE;
 }
 
 // 默认请求头
@@ -227,8 +246,9 @@ export const PATCH_V5 = {
   // R9 (2026-12-22)：CN 域名别名归一（防首次切号误判跨域）+ SessionBusV2 热切窗口放行瞬态 principal mismatch
   // R10 (2026-12-22)：防吊销加固（doRefreshSession 双向令牌回推 + 休眠唤醒 5 分钟无意义强刷抑制 + SessionPresence 热切防抖）
   // R11 (2026-12-24)：Watcher PID 状态文件（消除 mtime 误判重启）+ WSL/远程 catalog conversation_runtime_sources 冲突自愈与日志
-  V5_MARKER: '/*__BYOK_V5_R11__*/',
-  REVISION: 'V5_R11',
+  // R12 (2026-12-24)：切号前主动把宿主内存中旧账号最新令牌回推至 byok-token-sync.json（preserve_before_switch 防丢 RT）+ 透传 refreshExpiresAt
+  V5_MARKER: '/*__BYOK_V5_R12__*/',
+  REVISION: 'V5_R12',
 
   // 锚点 1: 会话服务类构造函数注入全局会话实例
   // 类名随宿主构建漂移 (AM -> HM)，硬编码类名必失效；
@@ -255,13 +275,13 @@ export const PATCH_V5 = {
   // 挂起或拒绝时 watcher 永不启动（2026-11-02 事故实证）。构造函数实例化必然执行。
   // __byokStarted 防重入；构造首句时 logService 未赋值由 __byokLog 的 try/catch 保护。
 
-  // 注入的完整 WATCHER_METHODS 源码块 (v5 R11: 跨平台目录 / 动态母体建链 / 企业租户同步 / 5.x 原地热换标记与CN域归一 / Catalog 冲突自愈迁移 / 宿主续期双向回推 / Watcher PID 活性状态 / 500ms 轮询 / 回执闭环)
+  // 注入的完整 WATCHER_METHODS 源码块 (v5 R12: 跨平台目录 / 动态母体建链 / 企业租户同步 / 5.x 原地热换标记与CN域归一 / Catalog 冲突自愈迁移 / 切号前旧号令牌回收 / 宿主续期双向回推 / Watcher PID 活性状态 / 500ms 轮询 / 回执闭环)
   // 注意：此处 marker 必须与 V5_MARKER 一致，否则自愈判定永远认为"未打补丁"而反复重打
   WATCHER_METHODS:
-    '/*__BYOK_V5_R11__*/' +
+    '/*__BYOK_V5_R12__*/' +
     '__byokLog(m){try{this.logService.info("[BYOK-SWITCH] "+m)}catch(_){}}' +
     '__byokDir(k){try{const pm=globalThis.__byokPath;if(!pm)return "";const h=process.env.HOME||process.env.USERPROFILE||"";const mac=process.platform==="darwin";const win=process.platform==="win32";if(k==="data"){if(mac)return pm.join(h,"Library","Application Support");if(!win)return process.env.XDG_CONFIG_HOME||pm.join(h,".config");return process.env.APPDATA||pm.join(h,"AppData","Roaming")}if(mac)return pm.join(h,"Library","Application Support");if(!win)return process.env.XDG_DATA_HOME||pm.join(h,".local","share");return process.env.LOCALAPPDATA||pm.join(h,"AppData","Local")}catch(e){return ""}}' +
-    '__byokWriteTokenSync(s){try{const fs=globalThis.__byokFs,pm=globalThis.__byokPath;if(!fs||!pm||!s||!s.account||!s.auth)return;const uid=String(s.account.uid||s.account.id||"").trim();const at=String(s.auth.accessToken||s.token||"").trim();const rt=String(s.auth.refreshToken||s.refreshToken||"").trim();if(!uid||(!at&&!rt))return;const d=this.__byokDir("data");if(!d)return;const f=pm.join(d,"CodeBuddy CN","byok-token-sync.json");const t=f+".tmp_"+Date.now()+"_"+Math.random().toString(36).slice(2,6);const p={uid,enterpriseId:String(s.account.enterpriseId||"").trim(),accessToken:at,refreshToken:rt,expiresAt:Number(s.auth.expiresAt||s.expiresAt||0),lastRefreshTime:Number(s.auth.lastRefreshTime||Date.now()),domain:String(s.auth.domain||s.domain||"www.codebuddy.cn"),syncedAt:Date.now()};try{fs.writeFileSync(t,JSON.stringify(p),"utf8");fs.renameSync(t,f)}finally{try{if(fs.existsSync(t))fs.unlinkSync(t)}catch(_){}}}catch(_){}}' +
+    '__byokWriteTokenSync(s){try{const fs=globalThis.__byokFs,pm=globalThis.__byokPath;if(!fs||!pm||!s||!s.account||!s.auth)return;const uid=String(s.account.uid||s.account.id||"").trim();const at=String(s.auth.accessToken||s.token||"").trim();const rt=String(s.auth.refreshToken||s.refreshToken||"").trim();if(!uid||(!at&&!rt))return;const d=this.__byokDir("data");if(!d)return;const f=pm.join(d,"CodeBuddy CN","byok-token-sync.json");const t=f+".tmp_"+Date.now()+"_"+Math.random().toString(36).slice(2,6);const p={uid,enterpriseId:String(s.account.enterpriseId||"").trim(),accessToken:at,refreshToken:rt,expiresAt:Number(s.auth.expiresAt||s.expiresAt||0),refreshExpiresAt:Number(s.auth.refreshExpiresAt||0),refreshExpiresIn:Number(s.auth.refreshExpiresIn||0),lastRefreshTime:Number(s.auth.lastRefreshTime||Date.now()),domain:String(s.auth.domain||s.domain||"copilot.tencent.com"),syncedAt:Date.now()};try{fs.writeFileSync(t,JSON.stringify(p),"utf8");fs.renameSync(t,f)}finally{try{if(fs.existsSync(t))fs.unlinkSync(t)}catch(_){}}}catch(_){}}' +
     '__byokReceipt(r){try{const fs=globalThis.__byokFs,pm=globalThis.__byokPath;if(!fs||!pm)return;const d=this.__byokDir("data");if(!d)return;const f=pm.join(d,"CodeBuddy CN","byok-switch-result.json");const t=f+".tmp_"+Date.now()+"_"+Math.random().toString(36).slice(2,6);try{fs.writeFileSync(t,JSON.stringify(r),"utf8");fs.renameSync(t,f)}finally{try{if(fs.existsSync(t))fs.unlinkSync(t)}catch(_){}}}catch(_){}}' +
     // 主进程绝不新建母体、绝不移走真实目录，且从 session-master.json 动态读取登记母体 UID。
     // 母体未登记/不存在/为空 → 安全跳过，把建链与合并交给扩展侧 SessionHealer。
@@ -300,6 +320,7 @@ export const PATCH_V5 = {
     'const prevDom=nd(prev?((prev.auth&&prev.auth.domain)||prev.domain||""):"");' +
     'const nextUid=s.account.uid;' +
     'const nextEnt=String(s.account.enterpriseId||"");' +
+    'if(prev&&prevUid&&(prevUid!==nextUid||prevEnt!==nextEnt))this.__byokWriteTokenSync(prev);' +
     'const nextDom=nd((s.auth&&s.auth.domain)||s.domain||"");' +
     'const sameScope=Boolean(prevUid&&nextUid&&prevEnt===nextEnt&&prevDom===nextDom);' +
     'globalThis.__byokInPlace=sameScope?{uid:nextUid,ent:nextEnt,dom:nextDom,until:Date.now()+15000}:null;' +
@@ -366,7 +387,7 @@ export const PATCH_V5 = {
     'fs=fm.default||fm;path=pm.default||pm;' +
     'globalThis.__byokFs=fs;globalThis.__byokPath=path;' +
     'dgw("boot");' +
-    'try{const sf=path.join(this.__byokDir("data"),"CodeBuddy CN","byok-watcher-state.json");const st=sf+".tmp_"+Date.now();fs.writeFileSync(st,JSON.stringify({pid:process.pid,marker:"V5_R11",startedAt:Date.now()}),"utf8");fs.renameSync(st,sf)}catch(_){}' +
+    'try{const sf=path.join(this.__byokDir("data"),"CodeBuddy CN","byok-watcher-state.json");const st=sf+".tmp_"+Date.now();fs.writeFileSync(st,JSON.stringify({pid:process.pid,marker:"V5_R12",startedAt:Date.now()}),"utf8");fs.renameSync(st,sf)}catch(_){}' +
     'const f=path.join(this.__byokDir("data"),"CodeBuddy CN","byok-switch.json");' +
     'dgw("watch "+f);' +
     'this.__byokLog("watcher on "+f);' +

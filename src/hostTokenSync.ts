@@ -4,6 +4,8 @@ import * as path from 'path';
 import { PATHS } from './constants';
 import { readJsonFileSafe } from './atomicFile';
 import { extractEnterpriseInfo, parseJwtPayloadSafe, resolveEnterprisePaymentType } from './domain';
+import { getVscodeSafe, isSupportedCodeBuddyHost } from './host';
+import { readHostLoginIdentity } from './hostSession';
 import type { AccountStore, CodeBuddyAccount } from './accountStore';
 
 /**
@@ -22,9 +24,17 @@ export interface HostTokenSnapshot {
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
+  refreshExpiresAt?: number;
+  refreshExpiresIn?: number;
   domain: string;
   lastRefreshTime?: number;
   source: 'byok-sync' | 'shared-auth';
+}
+
+export interface HostOwnershipOptions extends HostTokenSyncOptions {
+  storageJsonPath?: string;
+  watcherStatePath?: string;
+  hostRunning?: boolean;
 }
 
 export interface HostTokenSyncOptions {
@@ -73,11 +83,21 @@ function normalizeTokenField(raw: unknown): string {
   return s;
 }
 
-function normalizeExpiresAt(raw: unknown, accessToken: string): number {
+function normalizeTimestampMs(raw: unknown): number {
   let n = Number(raw || 0);
-  if (!Number.isFinite(n) || n < 0) n = 0;
-  if (n > 0 && n < 10_000_000_000) n *= 1000;
-  return n || extractJwtExpMs(accessToken) || 0;
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (n < 10_000_000_000) n *= 1000;
+  return Math.round(n);
+}
+
+function normalizeExpiresAt(raw: unknown, accessToken: string): number {
+  return normalizeTimestampMs(raw) || extractJwtExpMs(accessToken) || 0;
+}
+
+function extractStoredLastRefreshTime(account?: Pick<CodeBuddyAccount, 'authRaw'>): number {
+  const raw = account?.authRaw && typeof account.authRaw === 'object' ? (account.authRaw as any) : null;
+  const authObj = raw?.auth && typeof raw.auth === 'object' ? raw.auth : raw;
+  return normalizeTimestampMs(authObj?.lastRefreshTime);
 }
 
 function parseSyncFilePayload(data: any): HostTokenSnapshot | null {
@@ -87,7 +107,9 @@ function parseSyncFilePayload(data: any): HostTokenSnapshot | null {
   const refreshToken = normalizeTokenField(data.refreshToken || data.auth?.refreshToken);
   if (!uid || (!accessToken && !refreshToken)) return null;
   const entId = String(data.enterpriseId || data.account?.enterpriseId || '').trim() || undefined;
-  const domain = String(data.domain || data.auth?.domain || 'www.codebuddy.cn').trim() || 'www.codebuddy.cn';
+  const domain = String(data.domain || data.auth?.domain || 'copilot.tencent.com').trim() || 'copilot.tencent.com';
+  const refreshExpiresAt = normalizeTimestampMs(data.refreshExpiresAt || data.auth?.refreshExpiresAt) || undefined;
+  const refreshExpiresIn = Number(data.refreshExpiresIn || data.auth?.refreshExpiresIn || 0) || undefined;
   return {
     uid,
     ...(entId ? { enterpriseId: entId } : {}),
@@ -98,8 +120,10 @@ function parseSyncFilePayload(data: any): HostTokenSnapshot | null {
     accessToken,
     refreshToken,
     expiresAt: normalizeExpiresAt(data.expiresAt || data.auth?.expiresAt, accessToken),
+    ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+    ...(refreshExpiresIn ? { refreshExpiresIn } : {}),
     domain,
-    lastRefreshTime: Number(data.lastRefreshTime || data.syncedAt || 0) || undefined,
+    lastRefreshTime: normalizeTimestampMs(data.lastRefreshTime || data.syncedAt) || undefined,
     source: 'byok-sync'
   };
 }
@@ -114,7 +138,9 @@ function parseSharedAuthPayload(data: any): HostTokenSnapshot | null {
   const uid = String(acc.uid || acc.id || jwt?.sub || '').trim();
   if (!uid || !accessToken) return null;
   const entId = String(acc.enterpriseId || acc.enterprise_id || '').trim() || undefined;
-  const domain = String(auth.domain || data.domain || 'www.codebuddy.cn').trim() || 'www.codebuddy.cn';
+  const domain = String(auth.domain || data.domain || 'copilot.tencent.com').trim() || 'copilot.tencent.com';
+  const refreshExpiresAt = normalizeTimestampMs(auth.refreshExpiresAt || data.refreshExpiresAt) || undefined;
+  const refreshExpiresIn = Number(auth.refreshExpiresIn || data.refreshExpiresIn || 0) || undefined;
   return {
     uid,
     ...(entId ? { enterpriseId: entId } : {}),
@@ -125,8 +151,10 @@ function parseSharedAuthPayload(data: any): HostTokenSnapshot | null {
     accessToken,
     refreshToken,
     expiresAt: normalizeExpiresAt(auth.expiresAt || data.expiresAt, accessToken),
+    ...(refreshExpiresAt ? { refreshExpiresAt } : {}),
+    ...(refreshExpiresIn ? { refreshExpiresIn } : {}),
     domain,
-    lastRefreshTime: Number(auth.lastRefreshTime || 0) || undefined,
+    lastRefreshTime: normalizeTimestampMs(auth.lastRefreshTime) || undefined,
     source: 'shared-auth'
   };
 }
@@ -158,8 +186,8 @@ export function collectHostTokenSnapshots(options: HostTokenSyncOptions = {}): H
 
 /** 判断宿主同步来的凭证是否严格新于当前号池中保存的凭证（单调递增防回退） */
 export function isIncomingTokenNewer(
-  current: Pick<CodeBuddyAccount, 'accessToken' | 'refreshToken' | 'expiresAt' | 'status'>,
-  incoming: Pick<HostTokenSnapshot, 'accessToken' | 'refreshToken' | 'expiresAt'>
+  current: Pick<CodeBuddyAccount, 'accessToken' | 'refreshToken' | 'expiresAt' | 'status' | 'authRaw'>,
+  incoming: Pick<HostTokenSnapshot, 'accessToken' | 'refreshToken' | 'expiresAt' | 'lastRefreshTime'>
 ): boolean {
   const inAt = incoming.accessToken || '';
   const inRt = incoming.refreshToken || '';
@@ -183,8 +211,52 @@ export function isIncomingTokenNewer(
   const curExp = Number(current.expiresAt || 0);
   const inExp = Number(incoming.expiresAt || 0);
   if (inExp > 0 && curExp > 0 && inExp > curExp + 60_000) return true;
+
+  const curLastRef = extractStoredLastRefreshTime(current);
+  const inLastRef = normalizeTimestampMs(incoming.lastRefreshTime);
+  if (inLastRef > 0 && curLastRef > 0 && inLastRef > curLastRef && (!inExp || inExp > Date.now())) return true;
+
   if (current.status === 'expired' && inRt && inRt !== current.refreshToken && (!inExp || inExp > Date.now())) return true;
   return false;
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (err: any) { return err?.code === 'EPERM'; }
+}
+
+/**
+ * 判断指定账号当前是否正由运行中的 CodeBuddy 宿主独占持有（对齐 Cockpit Tools desktop_owns_session）。
+ * - 命中时后台预刷新调度器应跳过主动换票，将刷新权完全交由宿主 AuthMainService，防止双边争用一次性 RT 触发 Keycloak Reuse Detection 吊销。
+ * - 纯 Node 离线测试（既无 vscode 宿主又无活 watcher PID）默认返回 false，不误伤单测。
+ */
+export function isHostOwnedActiveAccount(
+  account?: Pick<CodeBuddyAccount, 'uid' | 'refreshToken' | 'enterpriseId' | 'profileRaw' | 'authRaw'>,
+  options: HostOwnershipOptions = {}
+): boolean {
+  const uid = String(account?.uid || '').trim();
+  const rt = String(account?.refreshToken || (account?.authRaw as any)?.refreshToken || '').trim();
+  if (!uid || !rt) return false;
+
+  let running = options.hostRunning;
+  if (running === undefined) {
+    const statePath = options.watcherStatePath ?? path.join(PATHS.CODEBUDDY_APPDATA_DIR, 'byok-watcher-state.json');
+    const stRes = statePath ? readJsonFileSafe<{ pid?: number }>(statePath) : { status: 'missing' as const };
+    const watcherAlive = stRes.status === 'ok' && isPidAlive(Number(stRes.data?.pid || 0));
+    const inSupportedVscode = Boolean(getVscodeSafe()?.env?.appName) && isSupportedCodeBuddyHost();
+    running = watcherAlive || inSupportedVscode;
+  }
+  if (!running) return false;
+
+  const targetEnt = extractEnterpriseInfo(account).enterpriseId || '';
+  const storageIdentity = readHostLoginIdentity(options.storageJsonPath ?? PATHS.CODEBUDDY_STORAGE_JSON);
+  if (storageIdentity.uid) {
+    return storageIdentity.uid === uid && storageIdentity.enterpriseId === targetEnt;
+  }
+
+  const snaps = collectHostTokenSnapshots(options);
+  return snaps.some((s) => s.uid === uid && (s.enterpriseId || '').trim() === targetEnt && Boolean(s.refreshToken));
 }
 
 /** 将宿主最新令牌安全回写到号池（带单调性校验、企业租户隔离与拒签 RT 过滤） */
@@ -205,21 +277,22 @@ export async function syncHostTokensToStore(
     if (!matched) continue;
     if (!isIncomingTokenNewer(matched, snap)) continue;
 
-    const nextAuthRaw = matched.authRaw && typeof matched.authRaw === 'object'
-      ? {
-          ...matched.authRaw,
-          ...(snap.accessToken ? { accessToken: snap.accessToken } : {}),
-          ...(snap.refreshToken ? { refreshToken: snap.refreshToken } : {}),
-          ...(snap.expiresAt > 0 ? { expiresAt: snap.expiresAt } : {})
-        }
-      : matched.authRaw;
+    const nextAuthRaw = {
+      ...(matched.authRaw && typeof matched.authRaw === 'object' ? matched.authRaw : {}),
+      ...(snap.accessToken ? { accessToken: snap.accessToken } : {}),
+      ...(snap.refreshToken ? { refreshToken: snap.refreshToken } : {}),
+      ...(snap.expiresAt > 0 ? { expiresAt: snap.expiresAt } : {}),
+      ...(snap.refreshExpiresAt ? { refreshExpiresAt: snap.refreshExpiresAt } : {}),
+      ...(snap.refreshExpiresIn ? { refreshExpiresIn: snap.refreshExpiresIn } : {}),
+      ...(snap.lastRefreshTime ? { lastRefreshTime: snap.lastRefreshTime } : {})
+    };
 
     const updated: CodeBuddyAccount = {
       ...matched,
       ...(snap.accessToken ? { accessToken: snap.accessToken } : {}),
       ...(snap.refreshToken ? { refreshToken: snap.refreshToken } : {}),
       ...(snap.expiresAt > 0 ? { expiresAt: snap.expiresAt } : {}),
-      ...(nextAuthRaw !== undefined ? { authRaw: nextAuthRaw } : {}),
+      authRaw: nextAuthRaw,
       status: matched.status === 'expired' ? 'idle' : matched.status
     };
     updates.push(updated);

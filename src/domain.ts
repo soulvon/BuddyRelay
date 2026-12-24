@@ -11,6 +11,7 @@ export interface EnterpriseIdentity {
 }
 
 export interface EnterpriseAccountLike {
+  uid?: string;
   enterpriseId?: string;
   enterpriseName?: string;
   accountType?: string;
@@ -44,7 +45,10 @@ function pickNonEmptyStr(...vals: unknown[]): string {
 
 export function extractEnterpriseInfo(account?: EnterpriseAccountLike): EnterpriseIdentity {
   if (!account || typeof account !== 'object') return { enterpriseId: '', enterpriseName: '', accountType: '' };
-  const p = account.profileRaw && typeof account.profileRaw === 'object' ? account.profileRaw : {};
+  const rawP = account.profileRaw && typeof account.profileRaw === 'object' ? account.profileRaw : {};
+  const accUid = typeof account.uid === 'string' ? account.uid.trim() : '';
+  const profUid = String(rawP.uid || rawP.id || '').trim();
+  const p = (!accUid || !profUid || profUid === accUid) ? rawP : {};
   const a = account.authRaw && typeof account.authRaw === 'object' ? account.authRaw : {};
   const jwt = (!account.enterpriseId && !p.enterpriseId && !p.enterprise_id && !p.tenantId && !p.tenant_id && !a.enterpriseId && !a.enterprise_id)
     ? parseJwtPayloadSafe(account.accessToken)

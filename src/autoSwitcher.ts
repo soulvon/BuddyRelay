@@ -2,7 +2,7 @@ import { EventEmitter } from 'events';
 import { CodeBuddyAccount, AccountStore, resolveAccountDisplayName } from './accountStore';
 import { SeamlessSwitcher, SwitchResult } from './seamlessSwitcher';
 import { OAuthService, isAuthRefreshPermanentRejection } from './oauthService';
-import { syncHostTokensToStore } from './hostTokenSync';
+import { HostOwnershipOptions, isHostOwnedActiveAccount, syncHostTokensToStore } from './hostTokenSync';
 import { httpRequest } from './httpClient';
 import { getOtherLockedUids } from './accountLock';
 import { API_ENDPOINTS, getCodeBuddyBaseUrl } from './constants';
@@ -34,6 +34,7 @@ export interface AutoSwitcherOptions {
   turnDetector?: () => ActiveTurnInfo;
   waitTurnIdle?: (options?: WaitTurnIdleOptions) => Promise<{ idle: boolean; waitedMs: number; timedOut: boolean }>;
   quotaDeferMs?: number;
+  hostOwnershipOptions?: HostOwnershipOptions;
 }
 
 /** 额度见底 / 429 速率限制自动轮换调度器 */
@@ -52,6 +53,7 @@ export class AutoSwitcher extends EventEmitter {
   private turnDetector: () => ActiveTurnInfo;
   private waitTurnIdleFn: (options?: WaitTurnIdleOptions) => Promise<{ idle: boolean; waitedMs: number; timedOut: boolean }>;
   private quotaDeferMs: number;
+  private hostOwnershipOptions?: HostOwnershipOptions;
   private isRotating: boolean = false;
   private lastAutoSwitchAt: number = 0;
   private getConfig: (() => { enabled: boolean; thresholdPercent: number; cooldownMinutes: number } | null) | null = null;
@@ -75,6 +77,7 @@ export class AutoSwitcher extends EventEmitter {
     this.turnDetector = options?.turnDetector || (() => detectActiveTurn());
     this.waitTurnIdleFn = options?.waitTurnIdle || ((opts) => waitForTurnIdle(opts));
     this.quotaDeferMs = options?.quotaDeferMs ?? 5000;
+    this.hostOwnershipOptions = options?.hostOwnershipOptions;
   }
 
   public setStrategy(strategy?: RotationStrategy): void { this.lockedStrategy = strategy; }
@@ -115,15 +118,39 @@ export class AutoSwitcher extends EventEmitter {
       : getCodeBuddyBaseUrl(account.domain);
     const url = ent.enterpriseId
       ? `${baseUrl}${API_ENDPOINTS.ENTERPRISE_USER_USAGE}`
-      : `${API_ENDPOINTS.CODEBUDDY_CN_BASE}${API_ENDPOINTS.CHECKIN_ACTIVITY_STATUS}`;
+      : `${baseUrl}${API_ENDPOINTS.CHECKIN_ACTIVITY_STATUS}`;
     try {
       const res = await httpRequest(url, {
         method: 'POST', headers: buildAuthHeaders(account, baseUrl, { 'Content-Type': 'application/json' }, ent.enterpriseId), body: {}, timeout: 6000
       });
       if (res.status === 401 || res.data?.code === 401) {
+        const isRejectedFn = (rt: string) =>
+          typeof (this.oauthService as any).isRefreshTokenRejected === 'function' && (this.oauthService as any).isRefreshTokenRejected(rt);
+        // 先尝试从宿主同步刚刷新出的新令牌（adopt_newer_login），避免白白消耗一次性 RT
+        const prevAccess = account.accessToken;
+        await syncHostTokensToStore(this.store, {
+          ...(this.hostOwnershipOptions || {}),
+          isRefreshTokenRejected: isRejectedFn
+        }).catch(() => {});
+        const synced = this.store.get(account.id) || this.store.get(account.uid);
+        if (synced && synced.accessToken && synced.accessToken !== prevAccess && synced.status !== 'expired') {
+          account.accessToken = synced.accessToken;
+          if (synced.refreshToken) account.refreshToken = synced.refreshToken;
+          if (synced.expiresAt) account.expiresAt = synced.expiresAt;
+          if (synced.authRaw) account.authRaw = synced.authRaw;
+          const recheck = await httpRequest(url, {
+            method: 'POST', headers: buildAuthHeaders(account, baseUrl, { 'Content-Type': 'application/json' }, ent.enterpriseId), body: {}, timeout: 6000
+          });
+          if (recheck.status !== 401 && recheck.data?.code !== 401) {
+            if (recheck.status === 429 || recheck.data?.code === 429) {
+              await this.store.markRateLimited(account.id, this.defaultCooldownMs);
+              return { valid: false, reason: t('err.probeRateLimited') };
+            }
+            return { valid: true, reason: 'adopted_host_token' };
+          }
+        }
         const refreshTok = account.refreshToken || (account.authRaw as any)?.refreshToken;
-        const isRejected = typeof (this.oauthService as any).isRefreshTokenRejected === 'function'
-          && (this.oauthService as any).isRefreshTokenRejected(refreshTok);
+        const isRejected = Boolean(refreshTok) && isRejectedFn(refreshTok);
         if (refreshTok && !isRejected) {
           try {
             const refreshed = typeof (this.oauthService as any).refreshAccountWithLock === 'function'
@@ -364,7 +391,10 @@ export class AutoSwitcher extends EventEmitter {
   public async runHealthCycle(): Promise<{ recoveredCount: number; refreshedCount: number }> {
     const isRejectedFn = (rt: string) =>
       typeof (this.oauthService as any).isRefreshTokenRejected === 'function' && (this.oauthService as any).isRefreshTokenRejected(rt);
-    await syncHostTokensToStore(this.store, { isRefreshTokenRejected: isRejectedFn }).catch(() => {});
+    await syncHostTokensToStore(this.store, {
+      ...(this.hostOwnershipOptions || {}),
+      isRefreshTokenRejected: isRejectedFn
+    }).catch(() => {});
 
     const all = this.store.getAll();
     const now = Date.now();
@@ -382,6 +412,8 @@ export class AutoSwitcher extends EventEmitter {
         if (acc.status === 'disabled' || !canRefreshNetwork || !this.autoRefreshTokens || !acc.refreshToken || !acc.expiresAt) continue;
         // 已被服务端永久拒签（401/12153）的一次性 RT 绝不再重放；未拒签的 expired 账号允许走互斥锁尝试救活一次
         if (isRejectedFn(acc.refreshToken)) continue;
+        // 宿主当前独占的在线活跃账号：刷新权交由运行中的宿主 AuthMainService，后台预刷新绝不抢跑消耗一次性 RT
+        if (acc.status !== 'expired' && isHostOwnedActiveAccount(acc, this.hostOwnershipOptions)) continue;
         const needsRefresh = (acc.expiresAt - now) < 3600_000 || acc.status === 'expired';
         if (needsRefresh && now - (this.lastRefreshFailAt.get(acc.id) || 0) >= 600_000) toRefresh.push(acc);
       }
